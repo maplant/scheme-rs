@@ -15,8 +15,8 @@ Scheme-rs is safe, fast, and does not sacrifice modern conveniences.
 
 - **Modern**: scheme-rs is a modern scheme implementation of the R6RS standard and includes 
   advanced features such as [delimited continuations](https://en.wikipedia.org/wiki/Delimited_continuation).
-- **Fast**: scheme-rs uses JIT compilation to provide performance on par with 
-  other modern scheme implementations.
+- **Fast(ish)**: scheme-rs uses JIT compilation and will hopefully soon be able to provide performance on par with 
+  other modern scheme implementations. It's not quite there yet, we're working on it.
 - **Easy to use**: scheme-rs makes it trivial to define Rust functions and data
   structures that are accessible from scheme code and vice-versa.
 - **Safe**: scheme-rs provides a completely safe API that is impossible to 
