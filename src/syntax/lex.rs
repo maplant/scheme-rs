@@ -404,13 +404,15 @@ impl<'a> Lexer<'a> {
                 }
                 Real::Rational(num, denom)
             } else if radix == 10 {
-                let mut fractional = String::new();
+                let mut fractional = None;
                 if maybe_await!(self.match_char('.'))? {
+                    let mut frac = String::new();
                     while let Some(ch) = maybe_await!(self.match_pred(|chr| chr.is_digit(radix)))? {
-                        fractional.push(ch);
+                        frac.push(ch);
                     }
+                    fractional = Some(frac);
                 }
-                if num.is_empty() && fractional.is_empty() {
+                if num.is_empty() && fractional.as_ref().is_none_or(String::is_empty) {
                     return Ok(None);
                 }
                 let suffix = maybe_await!(self.suffix())?;
@@ -808,12 +810,7 @@ impl Part {
     fn try_into_i64(&self, radix: u32) -> Option<i64> {
         let num = match &self.real {
             Real::Num(num) => i64::from_str_radix(num, radix).ok()?,
-            Real::Decimal(base, fract, None) if fract.is_empty() => base.parse().ok()?,
-            Real::Decimal(base, fract, Some(exp)) if fract.is_empty() && !exp.is_negative() => {
-                let base: i64 = base.parse().ok()?;
-                let exp = 10_i64.checked_pow((*exp).try_into().ok()?)?;
-                base.checked_mul(exp)?
-            }
+            Real::Decimal(base, None, None) => base.parse().ok()?,
             _ => return None,
         };
         Some(if self.neg { -num } else { num })
@@ -822,12 +819,7 @@ impl Part {
     fn try_into_integer(&self, radix: u32) -> Option<Integer> {
         let num = match &self.real {
             Real::Num(num) => Integer::from_string_base(radix as u8, num)?,
-            Real::Decimal(base, fract, None) if fract.is_empty() => {
-                Integer::from_string_base(10, base)?
-            }
-            Real::Decimal(base, fract, Some(exp)) if fract.is_empty() && !exp.is_negative() => {
-                Integer::from_sci_string(&format!("{base}e{exp}"))?
-            }
+            Real::Decimal(base, None, None) => Integer::from_string_base(10, base)?,
             _ => return None,
         };
         Some(if self.neg { -num } else { num })
@@ -866,12 +858,17 @@ impl Part {
                 let num = num / den;
                 Some(if self.neg { -num } else { num })
             }
-            Real::Decimal(base, fract, None) => {
+            Real::Decimal(base, Some(fract), None) => {
                 let num: f64 = format!("{base}.{fract}").parse().ok()?;
                 Some(if self.neg { -num } else { num })
             }
             Real::Decimal(base, fract, Some(exp)) => {
-                let num: f64 = format!("{base}.{fract}e{exp}").parse().ok()?;
+                let num = if let Some(fract) = fract {
+                    format!("{base}.{fract}e{exp}")
+                } else {
+                    format!("{base}e{exp}")
+                };
+                let num: f64 = num.parse().ok()?;
                 Some(if self.neg { -num } else { num })
             }
             _ => None,
@@ -891,7 +888,7 @@ enum Real {
     Inf,
     Num(String),
     Rational(String, String),
-    Decimal(String, String, Option<isize>),
+    Decimal(String, Option<String>, Option<isize>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -641,3 +641,6 @@
 
   (cell-owner)
   (assert-equal? (cell-owner) 3))
+
+;; 1. is an inexact number:
+(assert-equal? (inexact? 1.) #t)
