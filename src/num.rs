@@ -6,11 +6,11 @@
 //! The core numeric value for scheme-rs is [`Number`], which is a reference
 //! counted numeric value that can be any of the following types:
 //!
-//! - **Fixed num**: [a signed 64-bit integer](std::i64),
+//! - **Fixnum**: [a signed 64-bit integer](std::i64),
 //! - **Big num**: an [arbitrary-precision integer](malachite::Integer),
 //! - **Rational**: an
 //!   [arbitrary-precision rational](malachite::rational::Rational),
-//! - **Real**: a [64-bit IEEE float point number](std::f64), or
+//! - **Flonum**: an [64-bit IEEE float point number](std::f64) (aka a Real), or
 //! - **Complex**: a pair of two of any of the previous value types.
 //!
 //! `Number` implements all of the expected Rust operators, including [`Neg`],
@@ -30,7 +30,7 @@ use crate::{
     records::Embedded,
     registry::define,
     syntax::{Span, lex::Lexer},
-    value::{FIXNUM_MAX, FIXNUM_MIN, Value, ValueType},
+    value::{Value, ValueType, is_imm_fixnum, is_imm_flonum},
 };
 use malachite::{
     Integer,
@@ -64,7 +64,11 @@ pub enum NumberInner {
 
 #[derive(Clone)]
 pub(crate) enum NumberRepr {
-    Fixed(i64),
+    /// A 62 bit integer that can be stored without a heap allocation
+    ImmFixnum(i64),
+    /// A 62 bit float that can be stored without a heap allocation
+    ImmFlonum(f64),
+    /// A numerical value that requires a heap allocation
     Heap(Arc<NumberInner>),
 }
 
@@ -86,8 +90,11 @@ macro_rules! number_dispatch_method {
 impl Number {
     pub fn as_inner_ref(&self) -> Cow<'_, NumberInner> {
         match &self.0 {
-            NumberRepr::Fixed(fixed) => {
-                Cow::Owned(NumberInner::Simple(SimpleNumber::FixedInteger(*fixed)))
+            NumberRepr::ImmFixnum(fixed) => {
+                Cow::Owned(NumberInner::Simple(SimpleNumber::Fixnum(*fixed)))
+            }
+            NumberRepr::ImmFlonum(flo) => {
+                Cow::Owned(NumberInner::Simple(SimpleNumber::Flonum(*flo)))
             }
             NumberRepr::Heap(inner) => Cow::Borrowed(inner.as_ref()),
         }
@@ -95,7 +102,8 @@ impl Number {
 
     pub fn as_simple(&self) -> Option<Cow<'_, SimpleNumber>> {
         match &self.0 {
-            NumberRepr::Fixed(fixed) => Some(Cow::Owned(SimpleNumber::FixedInteger(*fixed))),
+            NumberRepr::ImmFixnum(fixed) => Some(Cow::Owned(SimpleNumber::Fixnum(*fixed))),
+            NumberRepr::ImmFlonum(flo) => Some(Cow::Owned(SimpleNumber::Flonum(*flo))),
             NumberRepr::Heap(inner) if let NumberInner::Simple(simple) = inner.as_ref() => {
                 Some(Cow::Borrowed(simple))
             }
@@ -227,18 +235,15 @@ impl Number {
     #[allow(clippy::should_implement_trait)]
     pub fn eq(&self, rhs: &Number) -> bool {
         match (&self.0, &rhs.0) {
-            (NumberRepr::Fixed(lhs), NumberRepr::Fixed(rhs)) => *lhs == *rhs,
+            (NumberRepr::ImmFixnum(lhs), NumberRepr::ImmFixnum(rhs)) => *lhs == *rhs,
+            (NumberRepr::ImmFlonum(lhs), NumberRepr::ImmFlonum(rhs)) => *lhs == *rhs,
             (NumberRepr::Heap(lhs), NumberRepr::Heap(rhs)) => Arc::ptr_eq(lhs, rhs),
             _ => false,
         }
     }
 
     pub fn eq_hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(&self.0).hash(state);
-        match &self.0 {
-            NumberRepr::Fixed(fixed) => fixed.hash(state),
-            NumberRepr::Heap(heap) => Arc::as_ptr(heap).hash(state),
-        }
+        self.hash(state);
     }
 
     pub fn eqv(&self, rhs: &Self) -> bool {
@@ -268,12 +273,14 @@ impl Number {
 
 impl From<NumberInner> for Number {
     fn from(value: NumberInner) -> Self {
-        if let NumberInner::Simple(SimpleNumber::FixedInteger(fixed)) = value
-            && (FIXNUM_MIN..=FIXNUM_MAX).contains(&fixed)
-        {
-            Self(NumberRepr::Fixed(fixed))
-        } else {
-            Self(NumberRepr::Heap(Arc::new(value)))
+        match value {
+            NumberInner::Simple(SimpleNumber::Fixnum(fix)) if is_imm_fixnum(fix) => {
+                Self(NumberRepr::ImmFixnum(fix))
+            }
+            NumberInner::Simple(SimpleNumber::Flonum(flo)) if is_imm_flonum(flo) => {
+                Self(NumberRepr::ImmFlonum(flo))
+            }
+            value => Self(NumberRepr::Heap(Arc::new(value))),
         }
     }
 }
@@ -284,9 +291,8 @@ where
 {
     fn from(simple_number: T) -> Self {
         match SimpleNumber::from(simple_number) {
-            SimpleNumber::FixedInteger(fixed) if (FIXNUM_MIN..=FIXNUM_MAX).contains(&fixed) => {
-                Self(NumberRepr::Fixed(fixed))
-            }
+            SimpleNumber::Fixnum(fix) if is_imm_fixnum(fix) => Self(NumberRepr::ImmFixnum(fix)),
+            SimpleNumber::Flonum(flo) if is_imm_flonum(flo) => Self(NumberRepr::ImmFlonum(flo)),
             simple_number => Self(NumberRepr::Heap(Arc::new(NumberInner::Simple(
                 simple_number,
             )))),
@@ -360,67 +366,67 @@ impl_simple_number_int_conversion_for_num!(Integer);
 #[derive(Clone)]
 #[repr(align(16))]
 pub enum SimpleNumber {
-    FixedInteger(i64),
+    Fixnum(i64),
     BigInteger(Integer),
     Rational(Rational),
-    Real(f64),
+    Flonum(f64),
 }
 
 impl SimpleNumber {
     pub fn zero() -> Self {
-        Self::FixedInteger(0)
+        Self::Fixnum(0)
     }
 
     pub fn one() -> Self {
-        Self::FixedInteger(1)
+        Self::Fixnum(1)
     }
 
     pub fn infinity() -> Self {
-        Self::Real(f64::INFINITY)
+        Self::Flonum(f64::INFINITY)
     }
 
     pub fn neg_infinity() -> Self {
-        Self::Real(f64::NEG_INFINITY)
+        Self::Flonum(f64::NEG_INFINITY)
     }
 
     pub fn is_zero(&self) -> bool {
         match self {
-            SimpleNumber::FixedInteger(i) => *i == 0,
+            SimpleNumber::Fixnum(i) => *i == 0,
             SimpleNumber::BigInteger(i) => *i == 0,
             SimpleNumber::Rational(r) => *r == 0,
-            SimpleNumber::Real(r) => *r == 0.0,
+            SimpleNumber::Flonum(r) => *r == 0.0,
         }
     }
 
     pub fn is_one(&self) -> bool {
         match self {
-            SimpleNumber::FixedInteger(i) => *i == 1,
+            SimpleNumber::Fixnum(i) => *i == 1,
             SimpleNumber::BigInteger(i) => *i == 1,
             SimpleNumber::Rational(r) => *r == 1,
-            SimpleNumber::Real(r) => *r == 1.0,
+            SimpleNumber::Flonum(r) => *r == 1.0,
         }
     }
 
     pub fn is_neg_one(&self) -> bool {
         match self {
-            SimpleNumber::FixedInteger(i) => *i == -1,
+            SimpleNumber::Fixnum(i) => *i == -1,
             SimpleNumber::BigInteger(i) => *i == -1,
             SimpleNumber::Rational(r) => *r == -1,
-            SimpleNumber::Real(r) => *r == -1.0,
+            SimpleNumber::Flonum(r) => *r == -1.0,
         }
     }
 
     pub fn is_exact(&self) -> bool {
         matches!(
             self,
-            Self::FixedInteger(_) | Self::BigInteger(_) | Self::Rational(_)
+            Self::Fixnum(_) | Self::BigInteger(_) | Self::Rational(_)
         )
     }
 
     pub fn to_string(&self, radix: u32, precision: Option<usize>) -> Option<String> {
         match radix {
             2 => match self {
-                SimpleNumber::FixedInteger(i) => Some(format!("{i:b}")),
+                SimpleNumber::Fixnum(i) => Some(format!("{i:b}")),
                 SimpleNumber::BigInteger(i) => Some(format!("{i:b}")),
                 SimpleNumber::Rational(r) => {
                     let (n, d) = r.numerator_and_denominator_ref();
@@ -430,10 +436,10 @@ impl SimpleNumber {
                         Some(format!("{n:b}/{d:b}"))
                     }
                 }
-                SimpleNumber::Real(_) => None,
+                SimpleNumber::Flonum(_) => None,
             },
             8 => match self {
-                SimpleNumber::FixedInteger(i) => Some(format!("{i:o}")),
+                SimpleNumber::Fixnum(i) => Some(format!("{i:o}")),
                 SimpleNumber::BigInteger(i) => Some(format!("{i:o}")),
                 SimpleNumber::Rational(r) => {
                     let (n, d) = r.numerator_and_denominator_ref();
@@ -443,13 +449,13 @@ impl SimpleNumber {
                         Some(format!("{n:o}/{d:o}"))
                     }
                 }
-                SimpleNumber::Real(_) => None,
+                SimpleNumber::Flonum(_) => None,
             },
             10 => match self {
-                SimpleNumber::FixedInteger(i) => Some(format!("{i}")),
+                SimpleNumber::Fixnum(i) => Some(format!("{i}")),
                 SimpleNumber::BigInteger(i) => Some(format!("{i}")),
                 SimpleNumber::Rational(r) => Some(format!("{r}")),
-                SimpleNumber::Real(r) => {
+                SimpleNumber::Flonum(r) => {
                     if let Some(precision) = precision {
                         Some(format!("{r:.precision$}"))
                     } else {
@@ -458,7 +464,7 @@ impl SimpleNumber {
                 }
             },
             16 => match self {
-                SimpleNumber::FixedInteger(i) => Some(format!("{i:X}")),
+                SimpleNumber::Fixnum(i) => Some(format!("{i:X}")),
                 SimpleNumber::BigInteger(i) => Some(format!("{i:X}")),
                 SimpleNumber::Rational(r) => {
                     let (n, d) = r.numerator_and_denominator_ref();
@@ -468,14 +474,14 @@ impl SimpleNumber {
                         Some(format!("{n:X}/{d:X}"))
                     }
                 }
-                SimpleNumber::Real(_) => None,
+                SimpleNumber::Flonum(_) => None,
             },
             _ => None,
         }
     }
 
     pub fn is_nan(&self) -> bool {
-        if let Self::Real(real) = self {
+        if let Self::Flonum(real) = self {
             real.is_nan()
         } else {
             false
@@ -483,11 +489,11 @@ impl SimpleNumber {
     }
 
     pub fn is_finite(&self) -> bool {
-        matches!(self, Self::Real(r) if r.is_finite())
+        matches!(self, Self::Flonum(r) if r.is_finite())
     }
 
     pub fn is_infinite(&self) -> bool {
-        if let Self::Real(real) = self {
+        if let Self::Flonum(real) = self {
             real.is_infinite()
         } else {
             false
@@ -496,65 +502,65 @@ impl SimpleNumber {
 
     pub fn is_negative(&self) -> bool {
         match self {
-            SimpleNumber::FixedInteger(i) => i.is_negative(),
+            SimpleNumber::Fixnum(i) => i.is_negative(),
             SimpleNumber::BigInteger(i) => *i < 0i32,
             SimpleNumber::Rational(r) => *r < 0i32,
-            SimpleNumber::Real(r) => r.is_sign_negative(),
+            SimpleNumber::Flonum(r) => r.is_sign_negative(),
         }
     }
 
     pub fn is_positive(&self) -> bool {
         match self {
-            SimpleNumber::FixedInteger(i) => i.is_positive(),
+            SimpleNumber::Fixnum(i) => i.is_positive(),
             SimpleNumber::BigInteger(i) => *i >= 0i32,
             SimpleNumber::Rational(r) => *r >= 0i32,
-            SimpleNumber::Real(r) => r.is_sign_positive(),
+            SimpleNumber::Flonum(r) => r.is_sign_positive(),
         }
     }
 
     pub fn is_integer(&self) -> bool {
         match self {
-            SimpleNumber::FixedInteger(_) | SimpleNumber::BigInteger(_) => true,
+            SimpleNumber::Fixnum(_) | SimpleNumber::BigInteger(_) => true,
             SimpleNumber::Rational(r) => *r.denominator_ref() == 1u32,
-            SimpleNumber::Real(r) => r.fract() == 0.0,
+            SimpleNumber::Flonum(r) => r.fract() == 0.0,
         }
     }
 
     pub fn is_rational(&self) -> bool {
         match self {
-            SimpleNumber::FixedInteger(_)
-            | SimpleNumber::BigInteger(_)
-            | SimpleNumber::Rational(_) => true,
-            SimpleNumber::Real(r) => !r.is_infinite() && !r.is_nan(),
+            SimpleNumber::Fixnum(_) | SimpleNumber::BigInteger(_) | SimpleNumber::Rational(_) => {
+                true
+            }
+            SimpleNumber::Flonum(r) => !r.is_infinite() && !r.is_nan(),
         }
     }
 
     pub fn to_integer(&self, rounding_mode: RoundingMode) -> Self {
         match self {
-            Self::FixedInteger(i) => Self::FixedInteger(*i),
+            Self::Fixnum(i) => Self::Fixnum(*i),
             Self::BigInteger(i) => Self::BigInteger(i.clone()),
             Self::Rational(r) => Self::BigInteger(Integer::rounding_from(r, rounding_mode).0),
-            Self::Real(r) if r.is_nan() || r.is_infinite() => Self::Real(*r),
-            Self::Real(r) => Self::BigInteger(Integer::rounding_from(*r, rounding_mode).0),
+            Self::Flonum(r) if r.is_nan() || r.is_infinite() => Self::Flonum(*r),
+            Self::Flonum(r) => Self::BigInteger(Integer::rounding_from(*r, rounding_mode).0),
         }
     }
 
     pub fn inexact(&self) -> Self {
         match self {
-            Self::FixedInteger(i) => Self::Real(*i as f64),
-            Self::BigInteger(i) => Self::Real(f64::rounding_from(i, RoundingMode::Nearest).0),
-            Self::Rational(r) => Self::Real(f64::rounding_from(r, RoundingMode::Nearest).0),
-            Self::Real(r) => Self::Real(*r),
+            Self::Fixnum(i) => Self::Flonum(*i as f64),
+            Self::BigInteger(i) => Self::Flonum(f64::rounding_from(i, RoundingMode::Nearest).0),
+            Self::Rational(r) => Self::Flonum(f64::rounding_from(r, RoundingMode::Nearest).0),
+            Self::Flonum(r) => Self::Flonum(*r),
         }
     }
 
     pub fn exact(&self) -> Self {
         match self {
             // We can do better than this, but it'll do for now
-            Self::Real(r) if !r.is_nan() && !r.is_infinite() && r.fract() == 0.0 => {
+            Self::Flonum(r) if !r.is_nan() && !r.is_infinite() && r.fract() == 0.0 => {
                 Self::BigInteger(Integer::rounding_from(*r, RoundingMode::Nearest).0)
             }
-            Self::Real(r) => match Rational::try_from_float_simplest(*r) {
+            Self::Flonum(r) => match Rational::try_from_float_simplest(*r) {
                 Ok(r) => Self::Rational(r),
                 _ => self.clone(),
             },
@@ -572,13 +578,13 @@ impl SimpleNumber {
 
     pub fn powi(&self, p: i32) -> Self {
         match self {
-            SimpleNumber::FixedInteger(i) => i.checked_pow(p as u32).map_or_else(
+            SimpleNumber::Fixnum(i) => i.checked_pow(p as u32).map_or_else(
                 || SimpleNumber::BigInteger(Integer::from(*i).pow(p as u64)),
-                SimpleNumber::FixedInteger,
+                SimpleNumber::Fixnum,
             ),
             SimpleNumber::BigInteger(i) => SimpleNumber::BigInteger(i.pow(p as u64)),
             SimpleNumber::Rational(r) => SimpleNumber::Rational(r.pow(p as u64)),
-            SimpleNumber::Real(r) => SimpleNumber::Real(r.powi(p)),
+            SimpleNumber::Flonum(r) => SimpleNumber::Flonum(r.powi(p)),
         }
     }
 
@@ -609,16 +615,13 @@ impl SimpleNumber {
             }
         }
         match (self, p) {
-            (SimpleNumber::FixedInteger(l), SimpleNumber::FixedInteger(r)) if *r >= 0 => {
+            (SimpleNumber::Fixnum(l), SimpleNumber::Fixnum(r)) if *r >= 0 => {
                 SimpleNumber::from(Integer::from(*l).pow(*r as u64))
             }
-            (SimpleNumber::FixedInteger(l), SimpleNumber::FixedInteger(r)) if *r < 0 => {
-                SimpleNumber::from(Rational::from_integers(
-                    Integer::from(1),
-                    Integer::from(*l).pow(-*r as u64),
-                ))
-            }
-            (SimpleNumber::FixedInteger(l), SimpleNumber::BigInteger(i)) if *i >= 0 => {
+            (SimpleNumber::Fixnum(l), SimpleNumber::Fixnum(r)) if *r < 0 => SimpleNumber::from(
+                Rational::from_integers(Integer::from(1), Integer::from(*l).pow(-*r as u64)),
+            ),
+            (SimpleNumber::Fixnum(l), SimpleNumber::BigInteger(i)) if *i >= 0 => {
                 let exp: Option<u64> = i.try_into().ok();
                 if let Some(exp) = exp {
                     SimpleNumber::from(Integer::from(*l).pow(exp))
@@ -626,7 +629,7 @@ impl SimpleNumber {
                     SimpleNumber::infinity()
                 }
             }
-            (SimpleNumber::FixedInteger(l), SimpleNumber::BigInteger(i)) if *i < 0 => {
+            (SimpleNumber::Fixnum(l), SimpleNumber::BigInteger(i)) if *i < 0 => {
                 let exp: Option<u64> = (&(-i)).try_into().ok();
                 if let Some(exp) = exp {
                     SimpleNumber::from(Rational::from_integers(
@@ -637,10 +640,10 @@ impl SimpleNumber {
                     SimpleNumber::zero()
                 }
             }
-            (SimpleNumber::BigInteger(l), SimpleNumber::FixedInteger(r)) if *r >= 0 => {
+            (SimpleNumber::BigInteger(l), SimpleNumber::Fixnum(r)) if *r >= 0 => {
                 SimpleNumber::from(l.pow(*r as u64))
             }
-            (SimpleNumber::BigInteger(l), SimpleNumber::FixedInteger(r)) if *r < 0 => {
+            (SimpleNumber::BigInteger(l), SimpleNumber::Fixnum(r)) if *r < 0 => {
                 SimpleNumber::from(Rational::from_integers(Integer::from(1), l.pow(-*r as u64)))
             }
             (SimpleNumber::BigInteger(l), SimpleNumber::BigInteger(i)) if *i >= 0 => {
@@ -659,10 +662,10 @@ impl SimpleNumber {
                     SimpleNumber::zero()
                 }
             }
-            (SimpleNumber::Rational(r), SimpleNumber::FixedInteger(exp)) if *exp >= 0 => {
+            (SimpleNumber::Rational(r), SimpleNumber::Fixnum(exp)) if *exp >= 0 => {
                 SimpleNumber::from(r.pow(*exp as u64))
             }
-            (SimpleNumber::Rational(r), SimpleNumber::FixedInteger(exp)) if *exp < 0 => {
+            (SimpleNumber::Rational(r), SimpleNumber::Fixnum(exp)) if *exp < 0 => {
                 SimpleNumber::from((Rational::from(1) / r).pow(-exp as u64))
             }
             (l, r) => {
@@ -675,14 +678,14 @@ impl SimpleNumber {
 
     pub fn sqrt(&self) -> Self {
         match self {
-            SimpleNumber::FixedInteger(i) => SimpleNumber::Real((*i as f64).sqrt()),
+            SimpleNumber::Fixnum(i) => SimpleNumber::Flonum((*i as f64).sqrt()),
             SimpleNumber::BigInteger(i) => {
-                SimpleNumber::Real(f64::rounding_from(i, RoundingMode::Nearest).0.sqrt())
+                SimpleNumber::Flonum(f64::rounding_from(i, RoundingMode::Nearest).0.sqrt())
             }
             SimpleNumber::Rational(r) => {
-                SimpleNumber::Real(f64::rounding_from(r, RoundingMode::Nearest).0.sqrt())
+                SimpleNumber::Flonum(f64::rounding_from(r, RoundingMode::Nearest).0.sqrt())
             }
-            SimpleNumber::Real(r) => SimpleNumber::Real(r.sqrt()),
+            SimpleNumber::Flonum(r) => SimpleNumber::Flonum(r.sqrt()),
         }
     }
 
@@ -694,59 +697,59 @@ impl SimpleNumber {
 
     pub fn to_f64(&self) -> f64 {
         match self {
-            Self::FixedInteger(i) => *i as f64,
+            Self::Fixnum(i) => *i as f64,
             Self::BigInteger(i) => f64::rounding_from(i, RoundingMode::Nearest).0,
             Self::Rational(r) => f64::rounding_from(r, RoundingMode::Nearest).0,
-            Self::Real(r) => *r,
+            Self::Flonum(r) => *r,
         }
     }
 
     pub fn exp(&self) -> Self {
-        Self::Real(self.to_f64().exp())
+        Self::Flonum(self.to_f64().exp())
     }
 
     pub fn ln(&self) -> Self {
-        Self::Real(self.to_f64().ln())
+        Self::Flonum(self.to_f64().ln())
     }
 
     pub fn sin(&self) -> Self {
-        Self::Real(self.to_f64().sin())
+        Self::Flonum(self.to_f64().sin())
     }
 
     pub fn cos(&self) -> Self {
-        Self::Real(self.to_f64().cos())
+        Self::Flonum(self.to_f64().cos())
     }
 
     pub fn tan(&self) -> Self {
-        Self::Real(self.to_f64().tan())
+        Self::Flonum(self.to_f64().tan())
     }
 
     pub fn sinh(&self) -> Self {
-        Self::Real(self.to_f64().sinh())
+        Self::Flonum(self.to_f64().sinh())
     }
 
     pub fn cosh(&self) -> Self {
-        Self::Real(self.to_f64().cosh())
+        Self::Flonum(self.to_f64().cosh())
     }
 
     pub fn tanh(&self) -> Self {
-        Self::Real(self.to_f64().tanh())
+        Self::Flonum(self.to_f64().tanh())
     }
 
     pub fn asin(&self) -> Self {
-        Self::Real(self.to_f64().asin())
+        Self::Flonum(self.to_f64().asin())
     }
 
     pub fn acos(&self) -> Self {
-        Self::Real(self.to_f64().acos())
+        Self::Flonum(self.to_f64().acos())
     }
 
     pub fn atan(&self) -> Self {
-        Self::Real(self.to_f64().atan())
+        Self::Flonum(self.to_f64().atan())
     }
 
     pub fn atan2(&self, num2: &Self) -> Self {
-        Self::Real(self.to_f64().atan2(num2.to_f64()))
+        Self::Flonum(self.to_f64().atan2(num2.to_f64()))
     }
 }
 
@@ -790,7 +793,7 @@ macro_rules! impl_from_int {
     ($ty:ty) => {
         impl From<$ty> for SimpleNumber {
             fn from(i: $ty) -> Self {
-                SimpleNumber::FixedInteger(i as i64)
+                SimpleNumber::Fixnum(i as i64)
             }
         }
     };
@@ -810,7 +813,7 @@ macro_rules! impl_from_large_int {
         impl From<$ty> for SimpleNumber {
             fn from(u: $ty) -> Self {
                 match u.try_into() {
-                    Ok(i) => SimpleNumber::FixedInteger(i),
+                    Ok(i) => SimpleNumber::Fixnum(i),
                     Err(_) => SimpleNumber::BigInteger(Integer::from(u)),
                 }
             }
@@ -837,7 +840,7 @@ impl From<Rational> for SimpleNumber {
 
 impl From<f64> for SimpleNumber {
     fn from(r: f64) -> Self {
-        Self::Real(r)
+        Self::Flonum(r)
     }
 }
 
@@ -854,10 +857,10 @@ macro_rules! number_try_into_impl_integer {
 
             fn try_from(num: &SimpleNumber) -> Result<$ty, Self::Error> {
                 match num {
-                    SimpleNumber::FixedInteger(i) => {
-                        // Since FixedInteger is i64, we can just check for
-                        // greater than size_of::<u32>() to know if we should just
-                        // cast the value to the type or check for the right size.
+                    SimpleNumber::Fixnum(i) => {
+                        // Since Fixnum is i64, we can just check for greater
+                        // than size_of::<u32>() to know if we should just cast
+                        // the value to the type or check for the right size.
                         if size_of::<$ty>() > size_of::<u32>() {
                             Ok(*i as $ty)
                         } else if *i <= $ty::MAX as i64 && *i >= $ty::MIN as i64 {
@@ -877,7 +880,7 @@ macro_rules! number_try_into_impl_integer {
                     SimpleNumber::Rational(_) => {
                         Err(Exception::conversion_error(stringify!($ty), "rational"))
                     }
-                    SimpleNumber::Real(_) => {
+                    SimpleNumber::Flonum(_) => {
                         Err(Exception::conversion_error(stringify!($ty), "real"))
                     }
                 }
@@ -895,7 +898,7 @@ macro_rules! number_try_into_impl_integer {
         impl From<&SimpleNumber> for Option<$ty> {
             fn from(num: &SimpleNumber) -> Option<$ty> {
                 match num {
-                    SimpleNumber::FixedInteger(i) => {
+                    SimpleNumber::Fixnum(i) => {
                         if size_of::<$ty>() > size_of::<u32>() {
                             Some(*i as $ty)
                         } else if *i <= $ty::MAX as i64 && *i >= $ty::MIN as i64 {
@@ -938,16 +941,16 @@ impl TryFrom<&SimpleNumber> for Integer {
 
     fn try_from(num: &SimpleNumber) -> Result<Integer, Self::Error> {
         match num {
-            SimpleNumber::FixedInteger(i) => Ok(Integer::from(*i)),
+            SimpleNumber::Fixnum(i) => Ok(Integer::from(*i)),
             SimpleNumber::BigInteger(i) => Ok(i.clone()),
             SimpleNumber::Rational(r) if *r.denominator_ref() == 1u32 => {
                 Ok(Integer::from(r.to_numerator()))
             }
             SimpleNumber::Rational(_) => Err(Exception::conversion_error("integer", "rational")),
-            SimpleNumber::Real(r) if !r.is_nan() && !r.is_infinite() && r.fract() == 0.0 => {
+            SimpleNumber::Flonum(r) if !r.is_nan() && !r.is_infinite() && r.fract() == 0.0 => {
                 Ok(Integer::rounding_from(*r, RoundingMode::Nearest).0)
             }
-            SimpleNumber::Real(_) => Err(Exception::conversion_error("integer", "real")),
+            SimpleNumber::Flonum(_) => Err(Exception::conversion_error("integer", "real")),
         }
     }
 }
@@ -963,16 +966,16 @@ impl TryFrom<SimpleNumber> for Integer {
 impl From<&SimpleNumber> for Option<Integer> {
     fn from(num: &SimpleNumber) -> Option<Integer> {
         match num {
-            SimpleNumber::FixedInteger(i) => Some(Integer::from(*i)),
+            SimpleNumber::Fixnum(i) => Some(Integer::from(*i)),
             SimpleNumber::BigInteger(i) => Some(i.clone()),
             SimpleNumber::Rational(r) if *r.denominator_ref() == 1u32 => {
                 Some(Integer::from(r.to_numerator()))
             }
             SimpleNumber::Rational(_) => None,
-            SimpleNumber::Real(r) if !r.is_nan() && !r.is_infinite() && r.fract() == 0.0 => {
+            SimpleNumber::Flonum(r) if !r.is_nan() && !r.is_infinite() && r.fract() == 0.0 => {
                 Some(Integer::rounding_from(*r, RoundingMode::Nearest).0)
             }
-            SimpleNumber::Real(_) => None,
+            SimpleNumber::Flonum(_) => None,
         }
     }
 }
@@ -988,8 +991,8 @@ impl TryFrom<&SimpleNumber> for f64 {
 
     fn try_from(num: &SimpleNumber) -> Result<f64, Self::Error> {
         match num {
-            SimpleNumber::FixedInteger(i) => Ok(*i as f64),
-            SimpleNumber::Real(r) => Ok(*r),
+            SimpleNumber::Fixnum(i) => Ok(*i as f64),
+            SimpleNumber::Flonum(r) => Ok(*r),
             SimpleNumber::Rational(r) => Ok(f64::rounding_from(r, RoundingMode::Nearest).0),
             SimpleNumber::BigInteger(_) => Err(Exception::conversion_error("f64", "integer")),
         }
@@ -1007,8 +1010,8 @@ impl TryFrom<SimpleNumber> for f64 {
 impl From<&SimpleNumber> for Option<f64> {
     fn from(num: &SimpleNumber) -> Option<f64> {
         match num {
-            SimpleNumber::FixedInteger(i) => Some(*i as f64),
-            SimpleNumber::Real(r) => Some(*r),
+            SimpleNumber::Fixnum(i) => Some(*i as f64),
+            SimpleNumber::Flonum(r) => Some(*r),
             SimpleNumber::Rational(r) => Some(f64::rounding_from(r, RoundingMode::Nearest).0),
             SimpleNumber::BigInteger(_) => None,
         }
@@ -1064,13 +1067,13 @@ impl From<Number> for Option<f64> {
 impl fmt::Display for SimpleNumber {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::FixedInteger(i) => write!(f, "{i}"),
+            Self::Fixnum(i) => write!(f, "{i}"),
             Self::BigInteger(i) => write!(f, "{i}"),
             Self::Rational(r) => write!(f, "{r}"),
-            Self::Real(r) if r.is_nan() => write!(f, "+nan.0"),
-            Self::Real(r) if r.is_infinite() && r.is_sign_positive() => write!(f, "+inf.0"),
-            Self::Real(r) if r.is_infinite() && r.is_sign_negative() => write!(f, "-inf.0"),
-            Self::Real(r) => write!(f, "{r:?}"),
+            Self::Flonum(r) if r.is_nan() => write!(f, "+nan.0"),
+            Self::Flonum(r) if r.is_infinite() && r.is_sign_positive() => write!(f, "+inf.0"),
+            Self::Flonum(r) if r.is_infinite() && r.is_sign_negative() => write!(f, "-inf.0"),
+            Self::Flonum(r) => write!(f, "{r:?}"),
         }
     }
 }
@@ -1078,13 +1081,13 @@ impl fmt::Display for SimpleNumber {
 impl fmt::Debug for SimpleNumber {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::FixedInteger(i) => write!(f, "{i}"),
+            Self::Fixnum(i) => write!(f, "{i}"),
             Self::BigInteger(i) => write!(f, "{i}"),
             Self::Rational(r) => write!(f, "{r}"),
-            Self::Real(r) if r.is_nan() => write!(f, "+nan.0"),
-            Self::Real(r) if r.is_infinite() && r.is_sign_positive() => write!(f, "+inf.0"),
-            Self::Real(r) if r.is_infinite() && r.is_sign_negative() => write!(f, "-inf.0"),
-            Self::Real(r) => write!(f, "{r:?}"),
+            Self::Flonum(r) if r.is_nan() => write!(f, "+nan.0"),
+            Self::Flonum(r) if r.is_infinite() && r.is_sign_positive() => write!(f, "+inf.0"),
+            Self::Flonum(r) if r.is_infinite() && r.is_sign_negative() => write!(f, "-inf.0"),
+            Self::Flonum(r) => write!(f, "{r:?}"),
         }
     }
 }
@@ -1093,7 +1096,7 @@ impl fmt::Debug for SimpleNumber {
 impl Hash for SimpleNumber {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
-            SimpleNumber::FixedInteger(i) => {
+            SimpleNumber::Fixnum(i) => {
                 0u8.hash(state);
                 i.hash(state);
             }
@@ -1125,7 +1128,7 @@ impl Hash for SimpleNumber {
                     r.hash(state)
                 }
             }
-            SimpleNumber::Real(r) => {
+            SimpleNumber::Flonum(r) => {
                 3u8.hash(state);
                 if r.is_nan() {
                     // Use the same bit pattern for all NaNs to mirror eqv
@@ -1141,36 +1144,33 @@ impl Hash for SimpleNumber {
 impl PartialEq for SimpleNumber {
     fn eq(&self, rhs: &Self) -> bool {
         match (self, rhs) {
-            (Self::FixedInteger(l), Self::FixedInteger(r)) => l == r,
+            (Self::Fixnum(l), Self::Fixnum(r)) => l == r,
             (Self::BigInteger(l), Self::BigInteger(r)) => l == r,
             (Self::Rational(l), Self::Rational(r)) => l == r,
-            (Self::Real(l), Self::Real(r)) => l == r,
+            (Self::Flonum(l), Self::Flonum(r)) => l == r,
 
-            (Self::BigInteger(big_int), Self::FixedInteger(fixed_int))
-            | (Self::FixedInteger(fixed_int), Self::BigInteger(big_int)) => fixed_int == big_int,
+            (Self::BigInteger(big_int), Self::Fixnum(fixed_int))
+            | (Self::Fixnum(fixed_int), Self::BigInteger(big_int)) => fixed_int == big_int,
 
-            (Self::Rational(rational), Self::FixedInteger(fixed_int))
-            | (Self::FixedInteger(fixed_int), Self::Rational(rational)) => fixed_int == rational,
+            (Self::Rational(rational), Self::Fixnum(fixed_int))
+            | (Self::Fixnum(fixed_int), Self::Rational(rational)) => fixed_int == rational,
 
             (Self::BigInteger(big_int), Self::Rational(rational))
             | (Self::Rational(rational), Self::BigInteger(big_int)) => big_int == rational,
 
-            (Self::BigInteger(big_int), Self::Real(float))
-            | (Self::Real(float), Self::BigInteger(big_int)) => float == big_int,
+            (Self::BigInteger(big_int), Self::Flonum(float))
+            | (Self::Flonum(float), Self::BigInteger(big_int)) => float == big_int,
 
-            (Self::Rational(rational), Self::Real(float))
-            | (Self::Real(float), Self::Rational(rational)) => float == rational,
+            (Self::Rational(rational), Self::Flonum(float))
+            | (Self::Flonum(float), Self::Rational(rational)) => float == rational,
 
-            (Self::FixedInteger(_), Self::Real(float))
-            | (Self::Real(float), Self::FixedInteger(_))
+            (Self::Fixnum(_), Self::Flonum(float)) | (Self::Flonum(float), Self::Fixnum(_))
                 if float.fract() != 0.0 =>
             {
                 false
             }
-            (Self::FixedInteger(fixed_int), Self::Real(float))
-            | (Self::Real(float), Self::FixedInteger(fixed_int)) => {
-                float.to_i64() == Some(*fixed_int)
-            }
+            (Self::Fixnum(fixed_int), Self::Flonum(float))
+            | (Self::Flonum(float), Self::Fixnum(fixed_int)) => float.to_i64() == Some(*fixed_int),
         }
     }
 }
@@ -1178,24 +1178,24 @@ impl PartialEq for SimpleNumber {
 impl PartialOrd for SimpleNumber {
     fn partial_cmp(&self, rhs: &Self) -> Option<Ordering> {
         match (self, rhs) {
-            (Self::FixedInteger(l), Self::FixedInteger(r)) => l.partial_cmp(r),
-            (Self::FixedInteger(l), Self::BigInteger(r)) => l.partial_cmp(r),
-            (Self::FixedInteger(l), Self::Rational(r)) => l.partial_cmp(r),
-            (Self::BigInteger(l), Self::FixedInteger(r)) => l.partial_cmp(r),
+            (Self::Fixnum(l), Self::Fixnum(r)) => l.partial_cmp(r),
+            (Self::Fixnum(l), Self::BigInteger(r)) => l.partial_cmp(r),
+            (Self::Fixnum(l), Self::Rational(r)) => l.partial_cmp(r),
+            (Self::BigInteger(l), Self::Fixnum(r)) => l.partial_cmp(r),
             (Self::BigInteger(l), Self::BigInteger(r)) => l.partial_cmp(r),
             (Self::BigInteger(l), Self::Rational(r)) => l.partial_cmp(r),
-            (Self::BigInteger(l), Self::Real(r)) => l.partial_cmp(r),
-            (Self::Rational(l), Self::FixedInteger(r)) => l.partial_cmp(r),
+            (Self::BigInteger(l), Self::Flonum(r)) => l.partial_cmp(r),
+            (Self::Rational(l), Self::Fixnum(r)) => l.partial_cmp(r),
             (Self::Rational(l), Self::BigInteger(r)) => l.partial_cmp(r),
             (Self::Rational(l), Self::Rational(r)) => l.partial_cmp(r),
-            (Self::Rational(l), Self::Real(r)) => l.partial_cmp(r),
-            (Self::Real(l), Self::BigInteger(r)) => l.partial_cmp(r),
-            (Self::Real(l), Self::Rational(r)) => l.partial_cmp(r),
-            (Self::Real(l), Self::Real(r)) => l.partial_cmp(r),
+            (Self::Rational(l), Self::Flonum(r)) => l.partial_cmp(r),
+            (Self::Flonum(l), Self::BigInteger(r)) => l.partial_cmp(r),
+            (Self::Flonum(l), Self::Rational(r)) => l.partial_cmp(r),
+            (Self::Flonum(l), Self::Flonum(r)) => l.partial_cmp(r),
             // I genuinely do not know how to properly implement these without
             // the use of big nums. This will work for now.
-            (Self::FixedInteger(l), Self::Real(r)) => Integer::from(*l).partial_cmp(r),
-            (Self::Real(l), Self::FixedInteger(r)) => l.partial_cmp(&Integer::from(*r)),
+            (Self::Fixnum(l), Self::Flonum(r)) => Integer::from(*l).partial_cmp(r),
+            (Self::Flonum(l), Self::Fixnum(r)) => l.partial_cmp(&Integer::from(*r)),
         }
     }
 }
@@ -1205,10 +1205,10 @@ impl Neg for SimpleNumber {
 
     fn neg(self) -> Self {
         match self {
-            Self::FixedInteger(i) => Self::FixedInteger(-i),
+            Self::Fixnum(i) => Self::Fixnum(-i),
             Self::BigInteger(i) => Self::BigInteger(-i),
             Self::Rational(r) => Self::Rational(-r),
-            Self::Real(r) => Self::Real(-r),
+            Self::Flonum(r) => Self::Flonum(-r),
         }
     }
 }
@@ -1218,13 +1218,13 @@ impl Neg for &'_ SimpleNumber {
 
     fn neg(self) -> SimpleNumber {
         match self {
-            SimpleNumber::FixedInteger(i) => i.checked_neg().map_or_else(
+            SimpleNumber::Fixnum(i) => i.checked_neg().map_or_else(
                 || SimpleNumber::BigInteger(-Integer::from(*i)),
-                SimpleNumber::FixedInteger,
+                SimpleNumber::Fixnum,
             ),
             SimpleNumber::BigInteger(i) => SimpleNumber::BigInteger(-i),
             SimpleNumber::Rational(r) => SimpleNumber::Rational(-r),
-            SimpleNumber::Real(r) => SimpleNumber::Real(-r),
+            SimpleNumber::Flonum(r) => SimpleNumber::Flonum(-r),
         }
     }
 }
@@ -1236,37 +1236,38 @@ macro_rules! impl_op_for_simple_numbers {
 
             fn $op(self, rhs: &SimpleNumber) -> SimpleNumber {
                 match (self, rhs) {
-                    (SimpleNumber::FixedInteger(l), SimpleNumber::FixedInteger(r)) => l
-                        .$checked(*r)
-                        .map(SimpleNumber::FixedInteger)
-                        .unwrap_or_else(|| {
+                    (SimpleNumber::Fixnum(l), SimpleNumber::Fixnum(r)) => {
+                        l.$checked(*r).map(SimpleNumber::Fixnum).unwrap_or_else(|| {
                             SimpleNumber::BigInteger(Integer::from(*l).$op(Integer::from(*r)))
-                        }),
+                        })
+                    }
                     (SimpleNumber::BigInteger(l), SimpleNumber::BigInteger(r)) => {
                         SimpleNumber::BigInteger(l.$op(r))
                     }
                     (SimpleNumber::Rational(l), SimpleNumber::Rational(r)) => {
                         SimpleNumber::Rational(l.$op(r))
                     }
-                    (SimpleNumber::Real(l), SimpleNumber::Real(r)) => SimpleNumber::Real(l.$op(r)),
-                    (SimpleNumber::BigInteger(l), SimpleNumber::FixedInteger(r)) => {
+                    (SimpleNumber::Flonum(l), SimpleNumber::Flonum(r)) => {
+                        SimpleNumber::Flonum(l.$op(r))
+                    }
+                    (SimpleNumber::BigInteger(l), SimpleNumber::Fixnum(r)) => {
                         i64::convertible_from(l)
                             .then(|| i64::wrapping_from(l).$checked(*r))
                             .flatten()
-                            .map(SimpleNumber::FixedInteger)
+                            .map(SimpleNumber::Fixnum)
                             .unwrap_or_else(|| SimpleNumber::BigInteger(l.$op(Integer::from(*r))))
                     }
-                    (SimpleNumber::FixedInteger(l), SimpleNumber::BigInteger(r)) => {
+                    (SimpleNumber::Fixnum(l), SimpleNumber::BigInteger(r)) => {
                         i64::convertible_from(r)
                             .then(|| l.$checked(i64::wrapping_from(r)))
                             .flatten()
-                            .map(SimpleNumber::FixedInteger)
+                            .map(SimpleNumber::Fixnum)
                             .unwrap_or_else(|| SimpleNumber::BigInteger(Integer::from(*l).$op(r)))
                     }
-                    (SimpleNumber::Rational(l), SimpleNumber::FixedInteger(r)) => {
+                    (SimpleNumber::Rational(l), SimpleNumber::Fixnum(r)) => {
                         SimpleNumber::Rational(l.$op(Rational::from(*r)))
                     }
-                    (SimpleNumber::FixedInteger(l), SimpleNumber::Rational(r)) => {
+                    (SimpleNumber::Fixnum(l), SimpleNumber::Rational(r)) => {
                         SimpleNumber::Rational(Rational::from(*l).$op(r))
                     }
 
@@ -1277,26 +1278,26 @@ macro_rules! impl_op_for_simple_numbers {
                         SimpleNumber::Rational(Rational::from(l).$op(r))
                     }
 
-                    (SimpleNumber::BigInteger(l), SimpleNumber::Real(r)) => {
-                        SimpleNumber::Real(f64::rounding_from(l, RoundingMode::Nearest).0.$op(*r))
+                    (SimpleNumber::BigInteger(l), SimpleNumber::Flonum(r)) => {
+                        SimpleNumber::Flonum(f64::rounding_from(l, RoundingMode::Nearest).0.$op(*r))
                     }
-                    (SimpleNumber::Real(l), SimpleNumber::BigInteger(r)) => {
-                        SimpleNumber::Real(l.$op(f64::rounding_from(r, RoundingMode::Nearest).0))
-                    }
-
-                    (SimpleNumber::Rational(l), SimpleNumber::Real(r)) => {
-                        SimpleNumber::Real(f64::rounding_from(l, RoundingMode::Nearest).0.$op(r))
-                    }
-                    (SimpleNumber::Real(l), SimpleNumber::Rational(r)) => {
-                        SimpleNumber::Real(l.$op(f64::rounding_from(r, RoundingMode::Nearest).0))
+                    (SimpleNumber::Flonum(l), SimpleNumber::BigInteger(r)) => {
+                        SimpleNumber::Flonum(l.$op(f64::rounding_from(r, RoundingMode::Nearest).0))
                     }
 
-                    (SimpleNumber::FixedInteger(l), SimpleNumber::Real(r)) => {
-                        SimpleNumber::Real((*l as f64).$op(r))
+                    (SimpleNumber::Rational(l), SimpleNumber::Flonum(r)) => {
+                        SimpleNumber::Flonum(f64::rounding_from(l, RoundingMode::Nearest).0.$op(r))
+                    }
+                    (SimpleNumber::Flonum(l), SimpleNumber::Rational(r)) => {
+                        SimpleNumber::Flonum(l.$op(f64::rounding_from(r, RoundingMode::Nearest).0))
                     }
 
-                    (SimpleNumber::Real(l), SimpleNumber::FixedInteger(r)) => {
-                        SimpleNumber::Real(l.$op(*r as f64))
+                    (SimpleNumber::Fixnum(l), SimpleNumber::Flonum(r)) => {
+                        SimpleNumber::Flonum((*l as f64).$op(r))
+                    }
+
+                    (SimpleNumber::Flonum(l), SimpleNumber::Fixnum(r)) => {
+                        SimpleNumber::Flonum(l.$op(*r as f64))
                     }
                 }
             }
@@ -1322,26 +1323,26 @@ impl Div for &SimpleNumber {
 
     fn div(self, rhs: &SimpleNumber) -> SimpleNumber {
         match (self, rhs) {
-            (SimpleNumber::FixedInteger(l), SimpleNumber::FixedInteger(r)) => {
+            (SimpleNumber::Fixnum(l), SimpleNumber::Fixnum(r)) => {
                 SimpleNumber::Rational(Rational::from(*l) / Rational::from(*r))
             }
             (SimpleNumber::BigInteger(l), SimpleNumber::BigInteger(r)) => {
                 SimpleNumber::Rational(Rational::from_integers_ref(l, r))
             }
             (SimpleNumber::Rational(l), SimpleNumber::Rational(r)) => SimpleNumber::Rational(l / r),
-            (SimpleNumber::Real(l), SimpleNumber::Real(r)) => SimpleNumber::Real(l / r),
+            (SimpleNumber::Flonum(l), SimpleNumber::Flonum(r)) => SimpleNumber::Flonum(l / r),
 
-            (SimpleNumber::BigInteger(l), SimpleNumber::FixedInteger(r)) => {
+            (SimpleNumber::BigInteger(l), SimpleNumber::Fixnum(r)) => {
                 SimpleNumber::Rational(Rational::from(l) / Rational::from(*r))
             }
-            (SimpleNumber::FixedInteger(l), SimpleNumber::BigInteger(r)) => {
+            (SimpleNumber::Fixnum(l), SimpleNumber::BigInteger(r)) => {
                 SimpleNumber::Rational(Rational::from(*l) / Rational::from(r))
             }
 
-            (SimpleNumber::Rational(l), SimpleNumber::FixedInteger(r)) => {
+            (SimpleNumber::Rational(l), SimpleNumber::Fixnum(r)) => {
                 SimpleNumber::Rational(l / Rational::from(*r))
             }
-            (SimpleNumber::FixedInteger(l), SimpleNumber::Rational(r)) => {
+            (SimpleNumber::Fixnum(l), SimpleNumber::Rational(r)) => {
                 SimpleNumber::Rational(Rational::from(*l) / r)
             }
 
@@ -1352,25 +1353,25 @@ impl Div for &SimpleNumber {
                 SimpleNumber::Rational(l / Rational::from(r))
             }
 
-            (SimpleNumber::BigInteger(l), SimpleNumber::Real(r)) => {
-                SimpleNumber::Real(f64::rounding_from(l, RoundingMode::Nearest).0 / *r)
+            (SimpleNumber::BigInteger(l), SimpleNumber::Flonum(r)) => {
+                SimpleNumber::Flonum(f64::rounding_from(l, RoundingMode::Nearest).0 / *r)
             }
-            (SimpleNumber::Real(l), SimpleNumber::BigInteger(r)) => {
-                SimpleNumber::Real(*l / f64::rounding_from(r, RoundingMode::Nearest).0)
-            }
-
-            (SimpleNumber::Rational(l), SimpleNumber::Real(r)) => {
-                SimpleNumber::Real(f64::rounding_from(l, RoundingMode::Nearest).0 / *r)
-            }
-            (SimpleNumber::Real(l), SimpleNumber::Rational(r)) => {
-                SimpleNumber::Real(*l / f64::rounding_from(r, RoundingMode::Nearest).0)
+            (SimpleNumber::Flonum(l), SimpleNumber::BigInteger(r)) => {
+                SimpleNumber::Flonum(*l / f64::rounding_from(r, RoundingMode::Nearest).0)
             }
 
-            (SimpleNumber::FixedInteger(l), SimpleNumber::Real(r)) => {
-                SimpleNumber::Real(*l as f64 / r)
+            (SimpleNumber::Rational(l), SimpleNumber::Flonum(r)) => {
+                SimpleNumber::Flonum(f64::rounding_from(l, RoundingMode::Nearest).0 / *r)
             }
-            (SimpleNumber::Real(l), SimpleNumber::FixedInteger(r)) => {
-                SimpleNumber::Real(l / *r as f64)
+            (SimpleNumber::Flonum(l), SimpleNumber::Rational(r)) => {
+                SimpleNumber::Flonum(*l / f64::rounding_from(r, RoundingMode::Nearest).0)
+            }
+
+            (SimpleNumber::Fixnum(l), SimpleNumber::Flonum(r)) => {
+                SimpleNumber::Flonum(*l as f64 / r)
+            }
+            (SimpleNumber::Flonum(l), SimpleNumber::Fixnum(r)) => {
+                SimpleNumber::Flonum(l / *r as f64)
             }
         }
     }
@@ -1389,9 +1390,9 @@ impl Rem for &'_ SimpleNumber {
 
     fn rem(self, rhs: &SimpleNumber) -> SimpleNumber {
         match (self, rhs) {
-            (SimpleNumber::FixedInteger(l), SimpleNumber::FixedInteger(r)) => l
+            (SimpleNumber::Fixnum(l), SimpleNumber::Fixnum(r)) => l
                 .checked_rem(*r)
-                .map(SimpleNumber::FixedInteger)
+                .map(SimpleNumber::Fixnum)
                 .unwrap_or_else(|| {
                     SimpleNumber::BigInteger(Integer::from(*l) % (Integer::from(*r)))
                 }),
@@ -1401,25 +1402,21 @@ impl Rem for &'_ SimpleNumber {
             (SimpleNumber::Rational(l), SimpleNumber::Rational(r)) => {
                 SimpleNumber::Rational(mod_rationals(l, r))
             }
-            (SimpleNumber::Real(l), SimpleNumber::Real(r)) => SimpleNumber::Real(l % r),
-            (SimpleNumber::BigInteger(l), SimpleNumber::FixedInteger(r)) => {
-                i64::convertible_from(l)
-                    .then(|| i64::wrapping_from(l).checked_rem(*r))
-                    .flatten()
-                    .map(SimpleNumber::FixedInteger)
-                    .unwrap_or_else(|| SimpleNumber::BigInteger(l % Integer::from(*r)))
-            }
-            (SimpleNumber::FixedInteger(l), SimpleNumber::BigInteger(r)) => {
-                i64::convertible_from(r)
-                    .then(|| l.checked_rem(i64::wrapping_from(r)))
-                    .flatten()
-                    .map(SimpleNumber::FixedInteger)
-                    .unwrap_or_else(|| SimpleNumber::BigInteger(Integer::from(*l) % r))
-            }
-            (SimpleNumber::Rational(l), SimpleNumber::FixedInteger(r)) => {
+            (SimpleNumber::Flonum(l), SimpleNumber::Flonum(r)) => SimpleNumber::Flonum(l % r),
+            (SimpleNumber::BigInteger(l), SimpleNumber::Fixnum(r)) => i64::convertible_from(l)
+                .then(|| i64::wrapping_from(l).checked_rem(*r))
+                .flatten()
+                .map(SimpleNumber::Fixnum)
+                .unwrap_or_else(|| SimpleNumber::BigInteger(l % Integer::from(*r))),
+            (SimpleNumber::Fixnum(l), SimpleNumber::BigInteger(r)) => i64::convertible_from(r)
+                .then(|| l.checked_rem(i64::wrapping_from(r)))
+                .flatten()
+                .map(SimpleNumber::Fixnum)
+                .unwrap_or_else(|| SimpleNumber::BigInteger(Integer::from(*l) % r)),
+            (SimpleNumber::Rational(l), SimpleNumber::Fixnum(r)) => {
                 SimpleNumber::Rational(mod_rationals(l, &Rational::from(*r)))
             }
-            (SimpleNumber::FixedInteger(l), SimpleNumber::Rational(r)) => {
+            (SimpleNumber::Fixnum(l), SimpleNumber::Rational(r)) => {
                 SimpleNumber::Rational(mod_rationals(&Rational::from(*l), r))
             }
 
@@ -1430,26 +1427,26 @@ impl Rem for &'_ SimpleNumber {
                 SimpleNumber::Rational(mod_rationals(&Rational::from(l), r))
             }
 
-            (SimpleNumber::BigInteger(l), SimpleNumber::Real(r)) => {
-                SimpleNumber::Real(f64::rounding_from(l, RoundingMode::Nearest).0 % *r)
+            (SimpleNumber::BigInteger(l), SimpleNumber::Flonum(r)) => {
+                SimpleNumber::Flonum(f64::rounding_from(l, RoundingMode::Nearest).0 % *r)
             }
-            (SimpleNumber::Real(l), SimpleNumber::BigInteger(r)) => {
-                SimpleNumber::Real(l % f64::rounding_from(r, RoundingMode::Nearest).0)
-            }
-
-            (SimpleNumber::Rational(l), SimpleNumber::Real(r)) => {
-                SimpleNumber::Real(f64::rounding_from(l, RoundingMode::Nearest).0 % r)
-            }
-            (SimpleNumber::Real(l), SimpleNumber::Rational(r)) => {
-                SimpleNumber::Real(l % f64::rounding_from(r, RoundingMode::Nearest).0)
+            (SimpleNumber::Flonum(l), SimpleNumber::BigInteger(r)) => {
+                SimpleNumber::Flonum(l % f64::rounding_from(r, RoundingMode::Nearest).0)
             }
 
-            (SimpleNumber::FixedInteger(l), SimpleNumber::Real(r)) => {
-                SimpleNumber::Real((*l as f64) % r)
+            (SimpleNumber::Rational(l), SimpleNumber::Flonum(r)) => {
+                SimpleNumber::Flonum(f64::rounding_from(l, RoundingMode::Nearest).0 % r)
+            }
+            (SimpleNumber::Flonum(l), SimpleNumber::Rational(r)) => {
+                SimpleNumber::Flonum(l % f64::rounding_from(r, RoundingMode::Nearest).0)
             }
 
-            (SimpleNumber::Real(l), SimpleNumber::FixedInteger(r)) => {
-                SimpleNumber::Real(l % *r as f64)
+            (SimpleNumber::Fixnum(l), SimpleNumber::Flonum(r)) => {
+                SimpleNumber::Flonum((*l as f64) % r)
+            }
+
+            (SimpleNumber::Flonum(l), SimpleNumber::Fixnum(r)) => {
+                SimpleNumber::Flonum(l % *r as f64)
             }
         }
     }
@@ -1667,7 +1664,7 @@ impl From<SimpleNumber> for ComplexNumber {
     fn from(value: SimpleNumber) -> Self {
         Self {
             re: value,
-            im: SimpleNumber::FixedInteger(0),
+            im: SimpleNumber::Fixnum(0),
         }
     }
 }
@@ -2301,7 +2298,7 @@ pub fn numerator(num: SimpleNumber) -> Value {
 pub fn denominator(num: SimpleNumber) -> Result<Value, Exception> {
     match num {
         SimpleNumber::Rational(r) => Ok(Value::from(Integer::from(r.into_denominator()))),
-        SimpleNumber::Real(r) => Ok(Value::from(
+        SimpleNumber::Flonum(r) => Ok(Value::from(
             f64::rounding_from(
                 &Rational::try_from_float_simplest(r)
                     .map_err(|_| Exception::error("not a rational"))?
@@ -2318,7 +2315,7 @@ pub fn denominator(num: SimpleNumber) -> Result<Value, Exception> {
 pub fn floor(num: SimpleNumber) -> Value {
     match num {
         SimpleNumber::Rational(r) => Value::from(Integer::rounding_from(r, RoundingMode::Floor).0),
-        SimpleNumber::Real(r) => Value::from(r.floor()),
+        SimpleNumber::Flonum(r) => Value::from(r.floor()),
         _ => Value::from(num),
     }
 }
@@ -2329,7 +2326,7 @@ pub fn ceiling(num: SimpleNumber) -> Value {
         SimpleNumber::Rational(r) => {
             Value::from(Integer::rounding_from(r, RoundingMode::Ceiling).0)
         }
-        SimpleNumber::Real(r) => Value::from(r.ceil()),
+        SimpleNumber::Flonum(r) => Value::from(r.ceil()),
         _ => Value::from(num),
     }
 }
@@ -2338,7 +2335,7 @@ pub fn ceiling(num: SimpleNumber) -> Value {
 pub fn truncate(num: SimpleNumber) -> Value {
     match num {
         SimpleNumber::Rational(r) => Value::from(Integer::rounding_from(r, RoundingMode::Down).0),
-        SimpleNumber::Real(r) => Value::from(r.trunc()),
+        SimpleNumber::Flonum(r) => Value::from(r.trunc()),
         _ => Value::from(num),
     }
 }
@@ -2349,7 +2346,7 @@ pub fn round(num: SimpleNumber) -> Value {
         SimpleNumber::Rational(r) => {
             Value::from(Integer::rounding_from(r, RoundingMode::Nearest).0)
         }
-        SimpleNumber::Real(r) => Value::from(r.round_ties_even()),
+        SimpleNumber::Flonum(r) => Value::from(r.round_ties_even()),
         _ => Value::from(num),
     }
 }
@@ -2362,10 +2359,10 @@ pub fn exp(z: Number) -> Number {
 #[define(name = "log", lib = "(rnrs base builtins (6))")]
 pub fn log(z: Value, base: Option<f64>) -> Result<f64, Exception> {
     let num = match z.try_to::<SimpleNumber>()? {
-        SimpleNumber::FixedInteger(i) => i as f64,
+        SimpleNumber::Fixnum(i) => i as f64,
         SimpleNumber::BigInteger(i) => f64::rounding_from(&i, RoundingMode::Nearest).0,
         SimpleNumber::Rational(r) => f64::rounding_from(&r, RoundingMode::Nearest).0,
-        SimpleNumber::Real(r) => r,
+        SimpleNumber::Flonum(r) => r,
     };
     if let Some(base) = base {
         Ok(num.log(base))
@@ -2527,7 +2524,7 @@ impl From<&Value> for Option<Fixnum> {
     fn from(value: &Value) -> Option<Fixnum> {
         if let Some(num) = value.cast::<Number>()
             && let NumberInner::Simple(simple) = &*num.as_inner_ref()
-            && let SimpleNumber::FixedInteger(fixnum) = simple
+            && let SimpleNumber::Fixnum(fixnum) = simple
         {
             Some(Fixnum(*fixnum))
         } else {
@@ -2542,7 +2539,7 @@ impl TryFrom<&Value> for Fixnum {
     fn try_from(value: &Value) -> Result<Self, Self::Error> {
         if let Some(num) = value.cast::<Number>()
             && let NumberInner::Simple(simple) = &*num.as_inner_ref()
-            && let SimpleNumber::FixedInteger(fixnum) = simple
+            && let SimpleNumber::Fixnum(fixnum) = simple
         {
             Ok(Fixnum(*fixnum))
         } else {
@@ -2558,17 +2555,17 @@ pub fn fixnum_pred(obj: Value) -> bool {
 
 #[define(name = "fixnum-width", lib = "(rnrs arithmetic fixnums (6))")]
 pub fn fixnum_width() -> i64 {
-    63
+    64
 }
 
 #[define(name = "least-fixnum", lib = "(rnrs arithmetic fixnums (6))")]
 pub fn least_fixnum() -> i64 {
-    FIXNUM_MIN
+    i64::MIN
 }
 
 #[define(name = "greatest-fixnum", lib = "(rnrs arithmetic fixnums (6))")]
 pub fn greatest_fixnum() -> i64 {
-    FIXNUM_MAX
+    i64::MAX
 }
 
 /// R6RS Flonums
@@ -2578,7 +2575,7 @@ impl From<&Value> for Option<Flonum> {
     fn from(value: &Value) -> Option<Flonum> {
         if let Some(num) = value.cast::<Number>()
             && let NumberInner::Simple(simple) = &*num.as_inner_ref()
-            && let SimpleNumber::Real(flonum) = simple
+            && let SimpleNumber::Flonum(flonum) = simple
         {
             Some(Flonum(*flonum))
         } else {
@@ -2593,7 +2590,7 @@ impl TryFrom<&Value> for Flonum {
     fn try_from(value: &Value) -> Result<Self, Self::Error> {
         if let Some(num) = value.cast::<Number>()
             && let NumberInner::Simple(simple) = &*num.as_inner_ref()
-            && let SimpleNumber::Real(flonum) = simple
+            && let SimpleNumber::Flonum(flonum) = simple
         {
             Ok(Flonum(*flonum))
         } else {

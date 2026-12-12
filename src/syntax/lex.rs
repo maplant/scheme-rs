@@ -746,10 +746,10 @@ impl TryFrom<(Part, u32)> for SimpleNumber {
 
     fn try_from((part, radix): (Part, u32)) -> Result<Self, Self::Error> {
         part.try_into_i64(radix)
-            .map(SimpleNumber::FixedInteger)
+            .map(SimpleNumber::Fixnum)
             .or_else(|| part.try_into_integer(radix).map(SimpleNumber::BigInteger))
             .or_else(|| part.try_into_rational(radix).map(SimpleNumber::Rational))
-            .or_else(|| part.try_into_f64(radix).map(SimpleNumber::Real))
+            .or_else(|| part.try_into_f64(radix).map(SimpleNumber::Flonum))
             .ok_or(ParseNumberError::NoValidRepresentation)
     }
 }
@@ -765,7 +765,7 @@ impl TryFrom<Number> for num::Number {
             let real_part: SimpleNumber = if let Some(real_part) = value.real_part {
                 (real_part, value.radix).try_into()?
             } else {
-                SimpleNumber::Real(0.0)
+                SimpleNumber::Flonum(0.0)
             };
             return Ok(num::Number(NumberRepr::Heap(Arc::new(
                 num::NumberInner::Complex(if value.is_polar {
