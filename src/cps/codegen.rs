@@ -22,8 +22,8 @@ use crate::{
     },
     runtime::Runtime,
     value::{
-        FALSE_VALUE, FIXNUM_MAX, FIXNUM_MIN, NULL_VALUE, TAG, TRUE_VALUE, Tag, UNDEFINED_VALUE,
-        Value as SchemeValue,
+        FALSE_VALUE, FIXNUM_SHIFT, FLONUM_SACRIFICED_BITS, FLONUM_ZERO, NULL_VALUE, TAG,
+        TRUE_VALUE, Tag, UNDEFINED_VALUE, Value as SchemeValue,
     },
 };
 
@@ -133,6 +133,7 @@ pub(crate) struct RuntimeFunctions {
     sub: FuncId,
     i64_to_number: FuncId,
     i128_to_number: FuncId,
+    f64_to_number: FuncId,
     mul: FuncId,
     div: FuncId,
     equal: FuncId,
@@ -600,6 +601,24 @@ impl CompilationUnit<'_, '_> {
         }
     }
 
+    fn decode_flonum_codegen(&mut self, val: Value) -> Value {
+        let bit60 = self.builder.ins().ushr_imm_u(val, 63);
+        let two = self.builder.ins().iconst(types::I64, 2);
+        let low = self.builder.ins().isub(two, bit60);
+        let low_bits_cleared = self.builder.ins().band_imm_u(val, !0b11);
+        let ored = self.builder.ins().bor(low_bits_cleared, low);
+        let rotated = self.builder.ins().rotr_imm_s(ored, 3);
+        let is_zero = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, val, FLONUM_ZERO as i64);
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let bits = self.builder.ins().select(is_zero, zero, rotated);
+        self.builder
+            .ins()
+            .bitcast(types::F64, MemFlagsData::new(), bits)
+    }
+
     /// branch on whether the value is on the heap before calling the runtime, bceause immediates
     /// non heap values dont need reference-count interaction(s)
     fn needs_rc_codegen(&mut self, val: Value) -> Value {
@@ -811,7 +830,7 @@ impl CompilationUnit<'_, '_> {
                     | PrimOp::GreaterEqual
             )
         {
-            self.fixnum_binop_codegen(
+            self.fast_binop_codegen(
                 primop,
                 lhs,
                 rhs,
@@ -821,7 +840,7 @@ impl CompilationUnit<'_, '_> {
                 deferred_local_conts,
             );
         } else {
-            let result = self.slow_value_primop_codegen(primop, &arg_vals);
+            let result = self.slow_primop_codegen(primop, &arg_vals);
 
             let bind = if primop.info().needs_drop {
                 IrValue::Owned(result)
@@ -917,7 +936,7 @@ impl CompilationUnit<'_, '_> {
         self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
     }
 
-    fn slow_value_primop_codegen(&mut self, primop: PrimOp, arg_vals: &[Value]) -> Value {
+    fn slow_primop_codegen(&mut self, primop: PrimOp, arg_vals: &[Value]) -> Value {
         let primop_info = primop.info();
 
         let mut args = if primop_info.variadic {
@@ -1002,7 +1021,7 @@ impl CompilationUnit<'_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fixnum_binop_codegen(
+    fn fast_binop_codegen(
         &mut self,
         primop: PrimOp,
         lhs: Value,
@@ -1012,23 +1031,31 @@ impl CompilationUnit<'_, '_> {
         deferred_procs: &mut Vec<ProcedureBundle>,
         deferred_local_conts: &mut Vec<ProcedureBundle>,
     ) {
-        // Both operands are fixnums iff the low bit of their bitwise-and is set.
-        let anded = self.builder.ins().band(lhs, rhs);
-        let low_bit = self.builder.ins().band_imm_s(anded, 1);
-        let both_fixnums = self.builder.ins().icmp_imm_s(IntCC::Equal, low_bit, 1);
+        // A fixnum's lower bits are 0b01. Therefore, subtracting 1 from a value
+        // will result in the two least significant bits being 0b00 iff the
+        // value is a fixnum. We can then determine if both values are fixnums
+        // by ORing them together and checking the two least significant bits.
+        //
+        // We can then re-use the minus-one values later to reduce the number of
+        // instructions needed to convert the results back to fixnums.
+        let lhs_m1 = self.builder.ins().iadd_imm_s(lhs, -1);
+        let rhs_m1 = self.builder.ins().iadd_imm_s(rhs, -1);
+        let ored = self.builder.ins().bor(lhs_m1, rhs_m1);
+        let low_bits = self.builder.ins().band_imm_s(ored, 0b11);
+        let both_fixnums = self.builder.ins().icmp_imm_s(IntCC::Equal, low_bits, 0b00);
 
-        let fast_block = self.builder.create_block();
-        let slow_block = self.builder.create_block();
+        let fixnum_block = self.builder.create_block();
+        let maybe_flonum_block = self.builder.create_block();
         let merge_block = self.builder.create_block();
         self.builder.append_block_param(merge_block, types::I64);
 
         self.builder
             .ins()
-            .brif(both_fixnums, fast_block, &[], slow_block, &[]);
+            .brif(both_fixnums, fixnum_block, &[], maybe_flonum_block, &[]);
 
-        // Fast path: both operands are fixnums.
-        self.builder.switch_to_block(fast_block);
-        self.builder.seal_block(fast_block);
+        // Fast path: both operands are fixnums
+        self.builder.switch_to_block(fixnum_block);
+        self.builder.seal_block(fixnum_block);
         match primop {
             PrimOp::Equal
             | PrimOp::Lesser
@@ -1054,44 +1081,35 @@ impl CompilationUnit<'_, '_> {
                     .jump(merge_block, &[BlockArg::Value(result)]);
             }
             PrimOp::Add | PrimOp::Sub => {
-                let lhs = self.builder.ins().sshr_imm_s(lhs, 1);
-                let rhs = self.builder.ins().sshr_imm_s(rhs, 1);
+                let (value, overflow) = match primop {
+                    PrimOp::Add => self.builder.ins().sadd_overflow(lhs_m1, rhs),
+                    PrimOp::Sub => self.builder.ins().ssub_overflow(lhs, rhs_m1),
+                    _ => unreachable!(),
+                };
+
+                let overflow_block = self.builder.create_block();
+
+                self.builder.ins().brif(
+                    overflow,
+                    overflow_block,
+                    &[],
+                    merge_block,
+                    &[BlockArg::Value(value)],
+                );
+
+                self.builder.switch_to_block(overflow_block);
+                self.builder.seal_block(overflow_block);
+                self.builder.set_cold_block(overflow_block);
+
+                // Overflow: re-do the calculation with the shifted values
+                let lhs = self.builder.ins().sshr_imm_s(lhs, FIXNUM_SHIFT as i64);
+                let rhs = self.builder.ins().sshr_imm_s(rhs, FIXNUM_SHIFT as i64);
                 let value = match primop {
                     PrimOp::Add => self.builder.ins().iadd(lhs, rhs),
                     PrimOp::Sub => self.builder.ins().isub(lhs, rhs),
                     _ => unreachable!(),
                 };
 
-                // Check if we're in range of an i64
-                let ge_min = self.builder.ins().icmp_imm_s(
-                    IntCC::SignedGreaterThanOrEqual,
-                    value,
-                    FIXNUM_MIN,
-                );
-                let le_max =
-                    self.builder
-                        .ins()
-                        .icmp_imm_s(IntCC::SignedLessThanOrEqual, value, FIXNUM_MAX);
-                let in_range = self.builder.ins().band(ge_min, le_max);
-
-                let encode_block = self.builder.create_block();
-                let overflow_block = self.builder.create_block();
-                self.builder
-                    .ins()
-                    .brif(in_range, encode_block, &[], overflow_block, &[]);
-
-                // Convert back to a Value
-                self.builder.switch_to_block(encode_block);
-                self.builder.seal_block(encode_block);
-                let shifted = self.builder.ins().ishl_imm_s(value, 1);
-                let result = self.builder.ins().bor_imm_s(shifted, 1);
-                self.builder
-                    .ins()
-                    .jump(merge_block, &[BlockArg::Value(result)]);
-
-                // The fixnum overflows 63 bits, allocate
-                self.builder.switch_to_block(overflow_block);
-                self.builder.seal_block(overflow_block);
                 let i64_to_number = self
                     .module
                     .declare_func_in_func(self.runtime_funcs.i64_to_number, self.builder.func);
@@ -1102,43 +1120,27 @@ impl CompilationUnit<'_, '_> {
                     .jump(merge_block, &[BlockArg::Value(result)]);
             }
             PrimOp::Mul => {
-                let lhs = self.builder.ins().sshr_imm_s(lhs, 1);
-                let rhs = self.builder.ins().sshr_imm_s(rhs, 1);
+                let rhs = self.builder.ins().sshr_imm_s(rhs, FIXNUM_SHIFT as i64);
+                let (value, overflow) = self.builder.ins().smul_overflow(lhs_m1, rhs);
 
-                let value = self.builder.ins().imul(lhs, rhs);
-                let hi = self.builder.ins().smulhi(lhs, rhs);
-                let sign = self.builder.ins().sshr_imm_s(value, 63);
-                let fits_i64 = self.builder.ins().icmp(IntCC::Equal, hi, sign);
-
-                let ge_min = self.builder.ins().icmp_imm_s(
-                    IntCC::SignedGreaterThanOrEqual,
-                    value,
-                    FIXNUM_MIN,
-                );
-                let le_max =
-                    self.builder
-                        .ins()
-                        .icmp_imm_s(IntCC::SignedLessThanOrEqual, value, FIXNUM_MAX);
-                let in_fixnum = self.builder.ins().band(ge_min, le_max);
-                let in_range = self.builder.ins().band(fits_i64, in_fixnum);
-
-                let encode_block = self.builder.create_block();
+                let value = self.builder.ins().bor_imm_s(value, Tag::Fixnum as i64);
                 let overflow_block = self.builder.create_block();
-                self.builder
-                    .ins()
-                    .brif(in_range, encode_block, &[], overflow_block, &[]);
+                self.builder.ins().brif(
+                    overflow,
+                    overflow_block,
+                    &[],
+                    merge_block,
+                    &[BlockArg::Value(value)],
+                );
 
-                self.builder.switch_to_block(encode_block);
-                self.builder.seal_block(encode_block);
-                let shifted = self.builder.ins().ishl_imm_s(value, 1);
-                let result = self.builder.ins().bor_imm_s(shifted, 1);
-                self.builder
-                    .ins()
-                    .jump(merge_block, &[BlockArg::Value(result)]);
-
-                // Overflow: convert to a bignum
+                // Overflow: re-do the calculation with the shifted values
                 self.builder.switch_to_block(overflow_block);
                 self.builder.seal_block(overflow_block);
+                self.builder.set_cold_block(overflow_block);
+
+                let lhs = self.builder.ins().sshr_imm_s(lhs, FIXNUM_SHIFT as i64);
+                let value = self.builder.ins().imul(lhs, rhs);
+                let hi = self.builder.ins().smulhi(lhs, rhs);
                 let i128_to_number = self
                     .module
                     .declare_func_in_func(self.runtime_funcs.i128_to_number, self.builder.func);
@@ -1151,9 +1153,126 @@ impl CompilationUnit<'_, '_> {
             _ => unreachable!(),
         }
 
+        self.builder.switch_to_block(maybe_flonum_block);
+        self.builder.seal_block(maybe_flonum_block);
+
+        // Both values are flonums if all of their two least significant bits
+        // are set. We can and them together and check.
+        let anded = self.builder.ins().band(lhs, rhs);
+        let low_bits = self.builder.ins().band_imm_s(anded, 0b11);
+        let both_flonums = self.builder.ins().icmp_imm_s(IntCC::Equal, low_bits, 0b11);
+
+        let flonum_block = self.builder.create_block();
+        let slow_block = self.builder.create_block();
+
+        self.builder
+            .ins()
+            .brif(both_flonums, flonum_block, &[], slow_block, &[]);
+
+        self.builder.switch_to_block(flonum_block);
+        self.builder.seal_block(flonum_block);
+
+        let flo_lhs = self.decode_flonum_codegen(lhs);
+        let flo_rhs = self.decode_flonum_codegen(rhs);
+
+        match primop {
+            PrimOp::Equal
+            | PrimOp::Lesser
+            | PrimOp::Greater
+            | PrimOp::LesserEqual
+            | PrimOp::GreaterEqual => {
+                let cc = match primop {
+                    PrimOp::Equal => FloatCC::Equal,
+                    PrimOp::Lesser => FloatCC::LessThan,
+                    PrimOp::Greater => FloatCC::GreaterThan,
+                    PrimOp::LesserEqual => FloatCC::LessThanOrEqual,
+                    PrimOp::GreaterEqual => FloatCC::GreaterThanOrEqual,
+                    _ => unreachable!(),
+                };
+                let cmp = self.builder.ins().fcmp(cc, flo_lhs, flo_rhs);
+                let true_val = self.builder.ins().iconst(types::I64, TRUE_VALUE as i64);
+                let false_val = self.builder.ins().iconst(types::I64, FALSE_VALUE as i64);
+                let result = self.builder.ins().select(cmp, true_val, false_val);
+                self.builder
+                    .ins()
+                    .jump(merge_block, &[BlockArg::Value(result)]);
+            }
+            PrimOp::Add | PrimOp::Sub | PrimOp::Mul => {
+                let value = match primop {
+                    PrimOp::Add => self.builder.ins().fadd(flo_lhs, flo_rhs),
+                    PrimOp::Sub => self.builder.ins().fsub(flo_lhs, flo_rhs),
+                    PrimOp::Mul => self.builder.ins().fmul(flo_lhs, flo_rhs),
+                    _ => unreachable!(),
+                };
+
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MemFlagsData::new(), value);
+
+                let nonzero_block = self.builder.create_block();
+
+                let is_zero = self.builder.ins().icmp_imm_u(IntCC::Equal, bits, 0);
+                let zero = self.builder.ins().iconst(types::I64, FLONUM_ZERO as i64);
+                self.builder.ins().brif(
+                    is_zero,
+                    merge_block,
+                    &[BlockArg::Value(zero)],
+                    nonzero_block,
+                    &[],
+                );
+
+                self.builder.switch_to_block(nonzero_block);
+                self.builder.seal_block(nonzero_block);
+
+                let top = self.builder.ins().ushr_imm_s(bits, 60);
+                let top = self.builder.ins().band_imm_s(top, 0b111);
+                let top = self.builder.ins().iadd_imm_s(top, -3);
+                let in_range = self
+                    .builder
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThan, top, 2);
+                let not_sacrificed = self.builder.ins().icmp_imm_s(
+                    IntCC::NotEqual,
+                    bits,
+                    FLONUM_SACRIFICED_BITS as i64,
+                );
+                let fits = self.builder.ins().band(in_range, not_sacrificed);
+
+                let encode_block = self.builder.create_block();
+                let box_block = self.builder.create_block();
+
+                self.builder
+                    .ins()
+                    .brif(fits, encode_block, &[], box_block, &[]);
+
+                self.builder.switch_to_block(encode_block);
+                self.builder.seal_block(encode_block);
+                let rotated = self.builder.ins().rotl_imm_s(bits, 3);
+                let result = self.builder.ins().bor_imm_s(rotated, 0b11);
+                self.builder
+                    .ins()
+                    .jump(merge_block, &[BlockArg::Value(result)]);
+
+                self.builder.switch_to_block(box_block);
+                self.builder.seal_block(box_block);
+                self.builder.set_cold_block(box_block);
+                let f64_to_number = self
+                    .module
+                    .declare_func_in_func(self.runtime_funcs.f64_to_number, self.builder.func);
+                let call = self.builder.ins().call(f64_to_number, &[value]);
+                let result = self.builder.inst_results(call)[0];
+                self.builder
+                    .ins()
+                    .jump(merge_block, &[BlockArg::Value(result)]);
+            }
+            _ => unreachable!(),
+        }
+
         self.builder.switch_to_block(slow_block);
         self.builder.seal_block(slow_block);
-        let result = self.slow_value_primop_codegen(primop, &[lhs, rhs]);
+
+        let result = self.slow_primop_codegen(primop, &[lhs, rhs]);
         self.builder
             .ins()
             .jump(merge_block, &[BlockArg::Value(result)]);

@@ -1587,6 +1587,7 @@ fn rust_type_to_cranelift_type(ty: &Type) -> Option<Ident> {
         Type::Path(path) if is_primitive(path, "bool") => Some(format_ident!("I8")),
         Type::Path(path) if is_primitive(path, "i32") => Some(format_ident!("I32")),
         Type::Path(path) if is_primitive(path, "u32") => Some(format_ident!("I32")),
+        Type::Path(path) if is_primitive(path, "f64") => Some(format_ident!("F64")),
         Type::Path(_) => Some(format_ident!("I64")),
         Type::Ptr(_) => Some(format_ident!("I64")),
         Type::Tuple(_) => None,

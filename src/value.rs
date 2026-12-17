@@ -117,8 +117,64 @@ pub(crate) const TRUE_VALUE: usize = 0x110001 << TAG_BITS | Tag::SmallValue as u
 pub(crate) const SYMBOL_CHAR: u32 = 0x110002;
 pub(crate) const NULL_VALUE: usize = Tag::Pair as usize;
 pub(crate) const UNDEFINED_VALUE: usize = Tag::Record as usize;
-pub const FIXNUM_MIN: i64 = -(1 << 62);
-pub const FIXNUM_MAX: i64 = (1 << 62) - 1;
+
+pub(crate) const FIXNUM_SHIFT: u64 = 2;
+pub(crate) const FIXNUM_MIN: i64 = -(1 << 61);
+pub(crate) const FIXNUM_MAX: i64 = (1 << 61) - 1;
+
+#[inline(always)]
+pub(crate) fn is_imm_fixnum(fix: i64) -> bool {
+    (FIXNUM_MIN..=FIXNUM_MAX).contains(&fix)
+}
+
+#[inline(always)]
+const fn encode_fixnum(fix: i64) -> usize {
+    (fix << FIXNUM_SHIFT) as usize
+}
+
+#[inline(always)]
+const fn decode_fixnum(raw: usize) -> i64 {
+    raw as i64 >> FIXNUM_SHIFT
+}
+
+// Taken from CRuby:
+
+/// 1.72723e-77
+pub const FLONUM_SACRIFICED_BITS: usize = 0x30_00_00_00_00_00_00_00;
+pub const FLONUM_ZERO: usize = 0x80_00_00_00_00_00_00_03;
+
+#[inline(always)]
+pub(crate) fn is_imm_flonum(flo: f64) -> bool {
+    let bits = flo.to_bits();
+    let top_bits = (bits >> 60) & 0b111;
+    bits == 0 || top_bits.wrapping_sub(3) < 2 && bits as usize != FLONUM_SACRIFICED_BITS
+}
+
+/// Encode a f64 into 62 bits. Taken from CRuby's numeric.h rb_float_new_inline
+/// Assumes that the value can be encoded, produces a junk value otherwise
+#[inline(always)]
+const fn encode_flonum(flo: f64) -> usize {
+    let bits = flo.to_bits();
+    if bits == 0 {
+        FLONUM_ZERO
+    } else {
+        // let top_bits = (bits >> 60) & 0b111;
+        ((bits.rotate_left(3) & !0b11) | 0b11) as usize
+    }
+}
+
+/// Decode a raw 64 bit flonum into an f64. Taken from CRuby's numeric.h
+/// rb_float_flonum_value
+#[inline(always)]
+pub(crate) const fn decode_flonum(raw: usize) -> f64 {
+    if raw == FLONUM_ZERO {
+        0.0
+    } else {
+        let raw = raw as u64;
+        let low = 2 - (raw >> 63);
+        f64::from_bits(((raw & !0b11) | low).rotate_right(3))
+    }
+}
 
 /// A Scheme value. See [the module documentation](scheme_rs::value) for more
 /// information.
@@ -183,7 +239,7 @@ impl Value {
                 Tag::Cell => {
                     Gc::increment_reference_count(untagged as *mut Value);
                 }
-                Tag::ReturnAddress | Tag::FixNum | Tag::SmallValue => (),
+                Tag::ReturnAddress | Tag::Fixnum | Tag::Flonum | Tag::SmallValue => (),
             }
         }
         Self(raw)
@@ -338,7 +394,12 @@ impl Value {
                 let cell = unsafe { Gc::from_raw(untagged as *mut CellInner) };
                 UnpackedValue::Cell(Cell(cell))
             }
-            Tag::FixNum => UnpackedValue::Number(Number(NumberRepr::Fixed(raw as i64 >> 1))),
+            Tag::Fixnum => {
+                UnpackedValue::Number(Number(NumberRepr::ImmFixnum(decode_fixnum(raw as usize))))
+            }
+            Tag::Flonum => {
+                UnpackedValue::Number(Number(NumberRepr::ImmFlonum(decode_flonum(raw as usize))))
+            }
             Tag::ReturnAddress => UnpackedValue::ReturnAddress(ReturnAddress(
                 NonNull::new(untagged as *mut u8).unwrap(),
             )),
@@ -521,7 +582,7 @@ impl Drop for Value {
                     }
                 }
                 Tag::Cell => drop(Gc::from_raw(untagged as *mut RwLock<Value>)),
-                Tag::ReturnAddress | Tag::FixNum | Tag::SmallValue => (),
+                Tag::ReturnAddress | Tag::Fixnum | Tag::Flonum | Tag::SmallValue => (),
             }
         }
     }
@@ -653,7 +714,8 @@ impl From<Exception> for Value {
 #[repr(u64)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Tag {
-    FixNum = 1,
+    Fixnum = 1,
+    Flonum = 3,
     Pair = 0 << 1,
     IPair = 1 << 1,
     SmallValue = 2 << 1,
@@ -669,7 +731,11 @@ impl From<usize> for Tag {
     #[inline(always)]
     fn from(tag: usize) -> Self {
         if tag & 1 == 1 {
-            Self::FixNum
+            if tag & 2 == 0 {
+                Self::Fixnum
+            } else {
+                Self::Flonum
+            }
         } else if tag == Self::Pair as usize {
             Self::Pair
         } else if tag == Self::IPair as usize {
@@ -741,8 +807,11 @@ impl UnpackedValue {
                     let untagged = Arc::into_raw(num);
                     Value::from_ptr_and_tag(untagged, Tag::Number)
                 }
-                NumberRepr::Fixed(fixed) => {
-                    Value::from_ptr_and_tag((fixed << 1) as *const (), Tag::FixNum)
+                NumberRepr::ImmFixnum(fix) => {
+                    Value::from_ptr_and_tag(encode_fixnum(fix) as *const (), Tag::Fixnum)
+                }
+                NumberRepr::ImmFlonum(flo) => {
+                    Value::from_ptr_and_tag(encode_flonum(flo) as *const (), Tag::Flonum)
                 }
             },
             Self::Symbol(sym) => Value::from_ptr_and_tag(

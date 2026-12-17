@@ -19,7 +19,7 @@ use crate::{
     gc::{Gc, Trace, init_gc},
     hashtables::EqualHashSet,
     lists::Pair,
-    num,
+    num::{self, Number, NumberInner, SimpleNumber},
     ports::{BufferMode, Port, Transcoder},
     proc::{
         Application, Args, ContBarrier, FuncPtr, ProcDebugInfo, Procedure, ProcedureInner,
@@ -28,7 +28,7 @@ use crate::{
     registry::Registry,
     symbols::Symbol,
     syntax::{Span, Syntax},
-    value::{Cell, TAG, UnpackedValue, Value},
+    value::{Cell, FIXNUM_SHIFT, TAG, Tag, UnpackedValue, Value, decode_flonum},
 };
 use cranelift_jit::{ArenaMemoryProvider, JITModule};
 use parking_lot::{Mutex, MutexGuard, RwLock};
@@ -786,8 +786,66 @@ unsafe extern "C" fn error_unbound_variable(symbol: u32) -> *const () {
 }
 
 #[runtime_fn]
+unsafe extern "C" fn i64_to_number(value: i64) -> *const () {
+    Value::into_raw(Value::from(num::Number::from(value)))
+}
+
+#[runtime_fn]
+unsafe extern "C" fn i128_to_number(lo: i64, hi: i64) -> *const () {
+    let value = ((hi as i128) << 64) | ((lo as u64) as i128);
+    Value::into_raw(Value::from(num::Number::from(value)))
+}
+
+#[runtime_fn]
+unsafe extern "C" fn f64_to_number(value: f64) -> *const () {
+    Value::into_raw(Value::from(num::Number::from(value)))
+}
+
+#[inline(always)]
+unsafe fn val_to_flo(raw: *const ()) -> Option<f64> {
+    let tagged = raw as usize;
+
+    if tagged & 0b11 == 0b11 {
+        Some(decode_flonum(tagged))
+    } else if tagged & 0b11 == 0b01 {
+        // This is a fixnum. Check if it fits in a flonum
+        let fixed = (tagged as i64) >> FIXNUM_SHIFT;
+        (fixed.unsigned_abs() <= 1 << 53).then_some(fixed as f64)
+    } else if tagged & TAG == Tag::Number as usize
+        && let NumberInner::Simple(SimpleNumber::Flonum(flo)) =
+            unsafe { &*((tagged & !TAG) as *const NumberInner) }
+    {
+        Some(*flo)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+unsafe fn args_to_flos(vals: *const *const (), num_vals: u32) -> Option<(f64, f64)> {
+    if num_vals != 2 {
+        return None;
+    }
+    let a = unsafe { vals.read() };
+    let b = unsafe { vals.add(1).read() };
+    // Both values cannot be fixed numbers
+    if a as usize & 0b11 == 0b01 && b as usize & 0b11 == 0b01 {
+        return None;
+    }
+    unsafe { Some((val_to_flo(a)?, val_to_flo(b)?)) }
+}
+
+#[inline(always)]
+fn flo_to_val(flo: f64) -> *const () {
+    Value::into_raw(Value::from(Number::from(flo)))
+}
+
+#[runtime_fn]
 unsafe extern "C" fn add(vals: *const *const (), num_vals: u32, error: *mut Value) -> *const () {
     unsafe {
+        if let Some((x, y)) = args_to_flos(vals, num_vals) {
+            return flo_to_val(x + y);
+        }
         let vals: Vec<_> = (0..num_vals)
             // Can't easily wrap these in a ManuallyDrop, so we dec the rc.
             .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
@@ -805,6 +863,9 @@ unsafe extern "C" fn add(vals: *const *const (), num_vals: u32, error: *mut Valu
 #[runtime_fn]
 unsafe extern "C" fn sub(vals: *const *const (), num_vals: u32, error: *mut Value) -> *const () {
     unsafe {
+        if let Some((x, y)) = args_to_flos(vals, num_vals) {
+            return flo_to_val(x - y);
+        }
         let vals: Vec<_> = (0..num_vals)
             .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
             .collect();
@@ -819,19 +880,11 @@ unsafe extern "C" fn sub(vals: *const *const (), num_vals: u32, error: *mut Valu
 }
 
 #[runtime_fn]
-unsafe extern "C" fn i64_to_number(value: i64) -> *const () {
-    Value::into_raw(Value::from(num::Number::from(value)))
-}
-
-#[runtime_fn]
-unsafe extern "C" fn i128_to_number(lo: i64, hi: i64) -> *const () {
-    let value = ((hi as i128) << 64) | ((lo as u64) as i128);
-    Value::into_raw(Value::from(num::Number::from(value)))
-}
-
-#[runtime_fn]
 unsafe extern "C" fn mul(vals: *const *const (), num_vals: u32, error: *mut Value) -> *const () {
     unsafe {
+        if let Some((x, y)) = args_to_flos(vals, num_vals) {
+            return flo_to_val(x * y);
+        }
         let vals: Vec<_> = (0..num_vals)
             .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
             .collect();
@@ -848,6 +901,11 @@ unsafe extern "C" fn mul(vals: *const *const (), num_vals: u32, error: *mut Valu
 #[runtime_fn]
 unsafe extern "C" fn div(vals: *const *const (), num_vals: u32, error: *mut Value) -> *const () {
     unsafe {
+        if let Some((x, y)) = args_to_flos(vals, num_vals)
+            && vals.add(1).read() as usize != 1
+        {
+            return flo_to_val(x / y);
+        }
         let vals: Vec<_> = (0..num_vals)
             .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
             .collect();
@@ -862,7 +920,7 @@ unsafe extern "C" fn div(vals: *const *const (), num_vals: u32, error: *mut Valu
 }
 
 macro_rules! define_comparison_fn {
-    ( $name:ident, $prim:ident ) => {
+    ( $name:ident, $prim:ident, $fast:expr ) => {
         #[runtime_fn]
         unsafe extern "C" fn $name(
             vals: *const *const (),
@@ -870,6 +928,10 @@ macro_rules! define_comparison_fn {
             error: *mut Value,
         ) -> *const () {
             unsafe {
+                if let Some((x, y)) = args_to_flos(vals, num_vals) {
+                    let fast: fn(f64, f64) -> bool = $fast;
+                    return Value::into_raw(Value::from(fast(x, y)));
+                }
                 let vals: Vec<_> = (0..num_vals)
                     .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
                     .collect();
@@ -885,8 +947,8 @@ macro_rules! define_comparison_fn {
     };
 }
 
-define_comparison_fn!(equal, equal_prim);
-define_comparison_fn!(greater, greater_prim);
-define_comparison_fn!(greater_equal, greater_equal_prim);
-define_comparison_fn!(lesser, lesser_prim);
-define_comparison_fn!(lesser_equal, lesser_equal_prim);
+define_comparison_fn!(equal, equal_prim, |x, y| x == y);
+define_comparison_fn!(greater, greater_prim, |x, y| x > y);
+define_comparison_fn!(greater_equal, greater_equal_prim, |x, y| x >= y);
+define_comparison_fn!(lesser, lesser_prim, |x, y| x < y);
+define_comparison_fn!(lesser_equal, lesser_equal_prim, |x, y| x <= y);
