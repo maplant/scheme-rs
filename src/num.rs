@@ -23,6 +23,7 @@
 //! method is provided, for which NaNs are treated as equivalent.
 
 use crate::{
+    Either,
     exceptions::Exception,
     gc::Trace,
     lists::iter,
@@ -36,7 +37,7 @@ use malachite::{
     Integer,
     base::{
         num::{
-            arithmetic::traits::{FloorSqrt, Parity, Pow},
+            arithmetic::traits::{FloorSqrt, Mod, Parity, Pow},
             conversion::traits::{ConvertibleFrom, RoundingFrom, WrappingFrom},
         },
         rounding_modes::RoundingMode,
@@ -2602,4 +2603,92 @@ impl TryFrom<&Value> for Flonum {
 #[define(name = "flonum?", lib = "(rnrs arithmetic flonums (6))")]
 pub fn flonum_pred(obj: Value) -> bool {
     obj.cast::<Flonum>().is_some()
+}
+
+enum IntegerRatio {
+    Fixnum(i64, i64),
+    Exact(Integer, Integer),
+    Inexact(f64, f64),
+}
+
+impl IntegerRatio {
+    fn new(n: &SimpleNumber, d: &SimpleNumber) -> Result<Self, Exception> {
+        fn exact(num: &SimpleNumber) -> Option<Either<i64, Integer>> {
+            match num {
+                SimpleNumber::Fixnum(fixnum) => Some(Either::Left(*fixnum)),
+                SimpleNumber::BigInteger(bignum) => Some(Either::Right(bignum.clone())),
+                SimpleNumber::Rational(rat) => Some(Either::Right(Integer::from_sign_and_abs(
+                    *rat >= 0i64,
+                    rat.to_numerator(),
+                ))),
+                _ => None,
+            }
+        }
+
+        if !n.is_integer() {
+            return Err(Exception::type_error("integer", "non-integer"));
+        }
+
+        if !d.is_integer() {
+            return Err(Exception::type_error("integer", "non-integer"));
+        }
+
+        if d.is_zero() {
+            return Err(Exception::error("division by zero"));
+        }
+
+        Ok(match (exact(n), exact(d)) {
+            (Some(Either::Left(n)), Some(Either::Left(d))) => Self::Fixnum(n, d),
+            (Some(Either::Right(n)), Some(Either::Left(d))) => Self::Exact(n, Integer::from(d)),
+            (Some(Either::Left(n)), Some(Either::Right(d))) => Self::Exact(Integer::from(n), d),
+            (Some(Either::Right(n)), Some(Either::Right(d))) => Self::Exact(n, d),
+            (None, _) | (_, None) => Self::Inexact(n.to_f64(), d.to_f64()),
+        })
+    }
+}
+
+#[define(lib = "(rnrs base builtins (6))")]
+pub fn quotient(n: SimpleNumber, d: SimpleNumber) -> Result<SimpleNumber, Exception> {
+    match IntegerRatio::new(&n, &d)? {
+        IntegerRatio::Fixnum(n, d) => Ok(n.checked_div(d).map_or_else(
+            || SimpleNumber::from(Integer::from(1u64 << 63)),
+            SimpleNumber::from,
+        )),
+        IntegerRatio::Exact(n, d) => Ok(SimpleNumber::from(n / d)),
+        IntegerRatio::Inexact(n, d) => Ok(SimpleNumber::from((n / d).trunc())),
+    }
+}
+
+#[define(lib = "(rnrs base builtins (6))")]
+pub fn remainder(n: SimpleNumber, d: SimpleNumber) -> Result<SimpleNumber, Exception> {
+    match IntegerRatio::new(&n, &d)? {
+        IntegerRatio::Fixnum(n, d) => Ok(SimpleNumber::from(n.wrapping_rem(d))),
+        IntegerRatio::Exact(n, d) => Ok(SimpleNumber::from(n % d)),
+        IntegerRatio::Inexact(n, d) => Ok(SimpleNumber::from(n % d)),
+    }
+}
+
+#[define(name = "modulo", lib = "(rnrs base builtins (6))")]
+pub fn floor_modulo(n: SimpleNumber, d: SimpleNumber) -> Result<SimpleNumber, Exception> {
+    match IntegerRatio::new(&n, &d)? {
+        IntegerRatio::Fixnum(n, d) => {
+            let r = n.wrapping_rem(d);
+            let r = if r != 0 && (r < 0) != (d < 0) {
+                r + d
+            } else {
+                r
+            };
+            Ok(SimpleNumber::from(r))
+        }
+        IntegerRatio::Exact(n, d) => Ok(SimpleNumber::from(n.mod_op(d))),
+        IntegerRatio::Inexact(n, d) => {
+            let r = n % d;
+            let r = if r != 0.0 && (r < 0.0) != (d < 0.0) {
+                r + d
+            } else {
+                r
+            };
+            Ok(SimpleNumber::from(r))
+        }
+    }
 }
