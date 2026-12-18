@@ -10,7 +10,7 @@ use cranelift::{
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 use indexmap::IndexMap;
-use std::{mem, ptr::NonNull};
+use std::{array, mem, ptr::NonNull};
 
 use crate::{
     cps::{
@@ -21,6 +21,7 @@ use crate::{
         ContBarrier, FuncPtr, ProcDebugInfo, Procedure, ProcedureInner, ReturnAddress, UserPtr,
     },
     runtime::Runtime,
+    stack::StackRecord,
     value::{
         FALSE_VALUE, FIXNUM_MAX, FIXNUM_MIN, NULL_VALUE, TAG, TRUE_VALUE, Tag, UNDEFINED_VALUE,
         Value as SchemeValue,
@@ -95,7 +96,7 @@ pub(crate) struct RuntimeFunctions {
     raise_wrong_num_args: FuncId,
     tail_callable: FuncId,
     pop_env: FuncId,
-    push_continuation: FuncId,
+    push_env: FuncId,
     call_continuation: FuncId,
     pop_return_address: FuncId,
     patch_env_slot: FuncId,
@@ -1441,8 +1442,72 @@ impl CompilationUnit<'_, '_> {
             // Check if this is a JIT continuation, and if it is, tail call it.
             let ret_to_tramp_block = self.builder.create_block();
             let tail_call_block = self.builder.create_block();
+            let check_tag_block = self.builder.create_block();
+            let fast_block = self.builder.create_block();
+            let slow_block = self.builder.create_block();
 
             let barrier = self.get_barrier();
+
+            // Check call stack is non-empty and the top is a return address:
+            let stack_len = self.builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                barrier,
+                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+            );
+
+            let is_non_empty = self.builder.ins().icmp_imm_s(IntCC::NotEqual, stack_len, 0);
+            self.builder
+                .ins()
+                .brif(is_non_empty, check_tag_block, &[], slow_block, &[]);
+
+            self.builder.switch_to_block(check_tag_block);
+            self.builder.seal_block(check_tag_block);
+
+            let stack_segment = self.builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                barrier,
+                (ContBarrier::CALL_STACK_OFFSET + StackRecord::SEGMENT_OFFSET) as i32,
+            );
+
+            // Find the top of the stack:
+            let stack_segment_offset = self.builder.ins().ishl_imm_s(stack_len, 3);
+            let stack_segment_top = self.builder.ins().iadd(stack_segment, stack_segment_offset);
+            let stack_top =
+                self.builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), stack_segment_top, -8);
+            let tag = self.builder.ins().band_imm_u(stack_top, TAG as i64);
+            let is_ret_addr =
+                self.builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, tag, Tag::ReturnAddress as i64);
+            self.builder
+                .ins()
+                .brif(is_ret_addr, fast_block, &[], ret_to_tramp_block, &[]);
+
+            self.builder.switch_to_block(fast_block);
+            self.builder.seal_block(fast_block);
+
+            let new_len = self.builder.ins().iadd_imm_s(stack_len, -1);
+            self.builder.ins().store(
+                MemFlagsData::new(),
+                new_len,
+                barrier,
+                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+            );
+
+            let ret_addr = self.builder.ins().band_imm_u(stack_top, !(TAG as i64));
+            let sig = self.builder.import_signature(cont_sig());
+            self.builder
+                .ins()
+                .return_call_indirect(sig, ret_addr, &args);
+
+            self.builder.switch_to_block(slow_block);
+            self.builder.seal_block(slow_block);
+            self.builder.set_cold_block(slow_block);
+
             let pop_return_address = self
                 .module
                 .declare_func_in_func(self.runtime_funcs.pop_return_address, self.builder.func);
@@ -1795,37 +1860,39 @@ impl CompilationUnit<'_, '_> {
     }
 
     fn alloc_procedure_codegen(&mut self, bundle: &ProcedureBundle, fix_vals: &HashSet<Local>) {
-        // Construct the env array. Recursive references between functions get
-        // a placeholder that will be overwritten once every function in the
-        // group has been allocated.
-        let env = self.alloc_array(bundle.env.len());
-        for (i, env_var) in bundle.env.iter().enumerate() {
-            let val = if bundle.args.continuation.is_some() && fix_vals.contains(env_var) {
-                // Undefined
-                self.builder.ins().iconst(types::I64, Tag::Record as i64)
-            } else {
-                match *self.live.fetch(env_var) {
-                    IrValue::Cell(val)
-                    | IrValue::CellRef(val)
-                    | IrValue::Ref(val)
-                    | IrValue::Owned(val) => val,
-                    IrValue::Dead => unreachable!("{env_var:?} is dead"),
-                }
-            };
-            self.array_store(env, i, val);
-        }
-
         let func_ref = self
             .module
             .declare_func_in_func(bundle.func_id, self.builder.func);
         let func_ptr = self.builder.ins().func_addr(types::I64, func_ref);
-        let env_addr = self.builder.ins().stack_addr(types::I64, env, 0);
-        let env_len = self
-            .builder
-            .ins()
-            .iconst(types::I32, bundle.env.len() as i64);
 
         if bundle.args.continuation.is_some() {
+            // This is a closure.
+            // Construct the env array. Recursive references between functions get
+            // a placeholder that will be overwritten once every function in the
+            // group has been allocated.
+            let env = self.alloc_array(bundle.env.len());
+            for (i, env_var) in bundle.env.iter().enumerate() {
+                let val = if fix_vals.contains(env_var) {
+                    // Undefined
+                    self.builder.ins().iconst(types::I64, Tag::Record as i64)
+                } else {
+                    match *self.live.fetch(env_var) {
+                        IrValue::Cell(val)
+                        | IrValue::CellRef(val)
+                        | IrValue::Ref(val)
+                        | IrValue::Owned(val) => val,
+                        IrValue::Dead => unreachable!("{env_var:?} is dead"),
+                    }
+                };
+                self.array_store(env, i, val);
+            }
+
+            let env_addr = self.builder.ins().stack_addr(types::I64, env, 0);
+            let env_len = self
+                .builder
+                .ins()
+                .iconst(types::I32, bundle.env.len() as i64);
+
             let mut args = vec![func_ptr, env_addr, env_len];
             args.push(if let Some(ref loc) = bundle.loc {
                 let debug_info = ProcDebugInfo::new(
@@ -1846,11 +1913,119 @@ impl CompilationUnit<'_, '_> {
             let proc = self.builder.inst_results(call)[0];
             self.live.bind(bundle.val, IrValue::Owned(proc));
         } else {
-            let args = [func_ptr, env_addr, env_len, self.get_barrier()];
-            let push_cont = self
+            // This is a continuation, we allocate the procedure by pushing the
+            // environment and function pointer onto the call stack.
+            let func_ptr = self
+                .builder
+                .ins()
+                .bor_imm_s(func_ptr, Tag::ReturnAddress as i64);
+
+            let fast_block = self.builder.create_block();
+            let slow_block = self.builder.create_block();
+            let merge_block = self.builder.create_block();
+
+            let barrier = self.builder.ins().get_pinned_reg(types::I64);
+
+            // Load the length from the stack and check if it fits the number of
+            // desired env variables:
+            let stack_len = self.builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                barrier,
+                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+            );
+            let stack_cap = self.builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                barrier,
+                (ContBarrier::CALL_STACK_OFFSET + StackRecord::CAP_OFFSET) as i32,
+            );
+            let new_stack_len = self
+                .builder
+                .ins()
+                .iadd_imm_s(stack_len, (bundle.env.len() + 1) as i64);
+            let fits_len =
+                self.builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, new_stack_len, stack_cap);
+
+            self.builder
+                .ins()
+                .brif(fits_len, fast_block, &[], slow_block, &[]);
+
+            // Fast path: copy the environment and add the length
+            self.builder.switch_to_block(fast_block);
+            self.builder.seal_block(fast_block);
+
+            let stack_segment = self.builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                barrier,
+                (ContBarrier::CALL_STACK_OFFSET + StackRecord::SEGMENT_OFFSET) as i32,
+            );
+
+            // Find the top of the stack:
+            let stack_segment_offset = self.builder.ins().ishl_imm_s(stack_len, 3);
+            let stack_segment_top = self.builder.ins().iadd(stack_segment, stack_segment_offset);
+
+            // Push the environment:
+            for (i, env_var) in bundle.env.iter().enumerate() {
+                let val = match *self.live.fetch(env_var) {
+                    IrValue::Cell(val)
+                    | IrValue::CellRef(val)
+                    | IrValue::Ref(val)
+                    | IrValue::Owned(val) => val,
+                    IrValue::Dead => unreachable!("{env_var:?} is dead"),
+                };
+                self.clone_value_codegen(val);
+                self.builder.ins().store(
+                    MemFlagsData::new(),
+                    val,
+                    stack_segment_top,
+                    (i * 8) as i32,
+                );
+            }
+
+            // Push the function pointer:
+            self.builder.ins().store(
+                MemFlagsData::new(),
+                func_ptr,
+                stack_segment_top,
+                (bundle.env.len() * 8) as i32,
+            );
+
+            self.builder.ins().store(
+                MemFlagsData::new(),
+                new_stack_len,
+                barrier,
+                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+            );
+
+            self.builder.ins().jump(merge_block, &[]);
+
+            // Slow path: repeatedly call push_env
+            self.builder.switch_to_block(slow_block);
+            self.builder.seal_block(slow_block);
+            self.builder.set_cold_block(slow_block);
+
+            let push_env = self
                 .module
-                .declare_func_in_func(self.runtime_funcs.push_continuation, self.builder.func);
-            self.builder.ins().call(push_cont, &args);
+                .declare_func_in_func(self.runtime_funcs.push_env, self.builder.func);
+            for env_var in bundle.env.iter() {
+                let val = match *self.live.fetch(env_var) {
+                    IrValue::Cell(val)
+                    | IrValue::CellRef(val)
+                    | IrValue::Ref(val)
+                    | IrValue::Owned(val) => val,
+                    IrValue::Dead => unreachable!("{env_var:?} is dead"),
+                };
+                self.builder.ins().call(push_env, &[barrier, val]);
+            }
+            self.builder.ins().call(push_env, &[barrier, func_ptr]);
+            self.builder.ins().jump(merge_block, &[]);
+
+            self.builder.switch_to_block(merge_block);
+            self.builder.seal_block(merge_block);
         }
     }
 
@@ -2050,31 +2225,117 @@ impl ProcedureBundle {
             }
 
             Some(proc_local)
-        } else {
-            // Load the environment by repeatedly calling pop_env:
-            let pop_env = module.declare_func_in_func(runtime_funcs.pop_env, builder.func);
-            let mut vals = Vec::with_capacity(self.env.len());
-            let barrier = builder.ins().get_pinned_reg(types::I64);
+        } else if !self.env.is_empty() {
+            // Simple optimization: check if the current stack size fits the
+            // environment; if it does, we can simply subtract the length and
+            // read the values.
+
+            let fast_block = builder.create_block();
+            let slow_block = builder.create_block();
+            let merge_block = builder.create_block();
+
             for _ in 0..self.env.len() {
-                let call = builder.ins().call(pop_env, &[barrier]);
-                vals.push(builder.inst_results(call)[0]);
+                builder.append_block_param(merge_block, types::I64);
             }
-            for (env_var, var) in self.env.iter().zip(vals.into_iter().rev()) {
+
+            let barrier = builder.ins().get_pinned_reg(types::I64);
+
+            // Load the length from the stack and check if it fits the number of
+            // desired env variables:
+            let stack_len = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                barrier,
+                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+            );
+            let fits_len = builder.ins().icmp_imm_u(
+                IntCC::UnsignedGreaterThanOrEqual,
+                stack_len,
+                self.env.len() as i64,
+            );
+            builder
+                .ins()
+                .brif(fits_len, fast_block, &[], slow_block, &[]);
+
+            // Fast path: copy the environment and subtract the length
+            builder.switch_to_block(fast_block);
+            builder.seal_block(fast_block);
+
+            let stack_segment = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                barrier,
+                (ContBarrier::CALL_STACK_OFFSET + StackRecord::SEGMENT_OFFSET) as i32,
+            );
+
+            // Find the top of the stack:
+            let stack_segment_offset = builder.ins().ishl_imm_s(stack_len, 3);
+            let stack_segment_top = builder.ins().iadd(stack_segment, stack_segment_offset);
+
+            // Load the environment:
+            let env = (0..self.env.len())
+                .map(|i| {
+                    BlockArg::Value(builder.ins().load(
+                        types::I64,
+                        MemFlagsData::new(),
+                        stack_segment_top,
+                        -(((i + 1) * 8) as i32),
+                    ))
+                })
+                .collect::<Vec<_>>();
+
+            let new_stack_len = builder
+                .ins()
+                .iadd_imm_s(stack_len, -(self.env.len() as i64));
+            builder.ins().store(
+                MemFlagsData::new(),
+                new_stack_len,
+                barrier,
+                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+            );
+
+            builder.ins().jump(merge_block, &env);
+
+            // Slow path: load the environment by repeatedly calling pop_env
+            builder.switch_to_block(slow_block);
+            builder.seal_block(slow_block);
+            builder.set_cold_block(slow_block);
+
+            let pop_env = module.declare_func_in_func(runtime_funcs.pop_env, builder.func);
+            let env = (0..self.env.len())
+                .map(|_| {
+                    let call = builder.ins().call(pop_env, &[barrier]);
+                    BlockArg::Value(builder.inst_results(call)[0])
+                })
+                .collect::<Vec<_>>();
+
+            builder.ins().jump(merge_block, &env);
+
+            builder.switch_to_block(merge_block);
+            builder.seal_block(merge_block);
+
+            for (env_var, var) in self
+                .env
+                .iter()
+                .zip(builder.block_params(merge_block).iter().rev())
+            {
                 let var = if cells.contains(env_var) {
-                    IrValue::Cell(var)
+                    IrValue::Cell(*var)
                 } else {
-                    IrValue::Owned(var)
+                    IrValue::Owned(*var)
                 };
                 live.bind(*env_var, var);
             }
 
+            None
+        } else {
             None
         };
 
         // Function prologue: check and unpack the arguments
         let arg_slots: [Value; NUM_ARG_SLOTS] = {
             let block_params = builder.block_params(entry_block);
-            std::array::from_fn(|i| block_params[arg1_param + i])
+            array::from_fn(|i| block_params[arg1_param + i])
         };
 
         let num_required = self.args.num_required();

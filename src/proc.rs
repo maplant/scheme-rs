@@ -1178,6 +1178,8 @@ pub struct ContBarrier<'a> {
 static NEXT_BARRIER_ID: AtomicUsize = AtomicUsize::new(0);
 
 impl<'a> ContBarrier<'a> {
+    pub(crate) const CALL_STACK_OFFSET: usize = mem::offset_of!(Self, call_stack);
+
     pub fn new() -> Self {
         let mut this = Self {
             id: NEXT_BARRIER_ID.fetch_add(1, Ordering::Relaxed),

@@ -500,6 +500,15 @@ unsafe extern "C" fn pop_env(barrier: *mut ContBarrier) -> *const () {
     unsafe { Value::into_raw(barrier.as_mut().unwrap_unchecked().pop_env()) }
 }
 
+/// Push a value to the top of the call stack.
+#[runtime_fn]
+unsafe extern "C" fn push_env(barrier: *mut ContBarrier, val: *const ()) {
+    unsafe {
+        let barrier = barrier.as_mut().unwrap_unchecked();
+        barrier.call_stack.push(Value::from_raw_inc_rc(val));
+    }
+}
+
 /// Raise a wrong number of arguments exception and drop the arguments
 #[runtime_fn]
 unsafe extern "C" fn raise_wrong_num_args(
@@ -685,25 +694,6 @@ unsafe extern "C" fn list(vals: *const *const (), num_vals: u32) -> *const () {
         }
     }
     Value::into_raw(list)
-}
-
-/// Allocate a continuation
-#[runtime_fn]
-unsafe extern "C" fn push_continuation(
-    fn_ptr: NonNull<u8>,
-    env: *const *const (),
-    num_envs: u32,
-    barrier: *mut ContBarrier,
-) {
-    unsafe {
-        let barrier = barrier.as_mut().unwrap_unchecked();
-        for i in 0..num_envs {
-            barrier
-                .call_stack
-                .push(Value::from_raw_inc_rc(env.add(i as usize).read()));
-        }
-        barrier.call_stack.push(Value::from(ReturnAddress(fn_ptr)));
-    }
 }
 
 /// Call the continuation at the top of the stack.

@@ -1,25 +1,22 @@
-//! Basic analysis stuff that we need.
-//!
-//! ## Free Variables:
-//!
-//! The free variables of a function are essentially the variables that we need
-//! to store in the environment for the closure we create for that function.
-//! Functions with no free variables do not escape and thus do not need a
-//! closure.
-//!
-//! To begin, we are converting all functions to closures, regardless of whether
-//! or not they escape. In this case, the free variables of a function f is
-//! simply F(f) =  V(f) - B(f), where V(f) is the variables in the body of f and
-//! B(f) are the variables introduced in a binding in f.
-//!
-//! The function name itself does not count as a bound variable, and thus is a
-//! free variable in the context of the function's body. Also, _globals_ do not
-//! count as free variables, because we already have a different way for
-//! accessing those.
+//! CPS Analysis needed for codegen and optimizations
 
 use super::*;
 use std::{collections::VecDeque, slice};
 
+/// The free variables of a function are essentially the variables that we need
+/// to store in the environment for the closure we create for that function.
+/// Functions with no free variables do not escape and thus do not need a
+/// closure.
+///
+/// To begin, we are converting all functions to closures, regardless of whether
+/// or not they escape. In this case, the free variables of a function f is
+/// simply F(f) =  V(f) - B(f), where V(f) is the variables in the body of f and
+/// B(f) are the variables introduced in a binding in f.
+///
+/// The function name itself does not count as a bound variable, and thus is a
+/// free variable in the context of the function's body. Also, _globals_ do not
+/// count as free variables, because we already have a different way for
+/// accessing those.
 pub(crate) struct FreeVariables {
     free_vars: HashMap<Local, HashSet<Local>>,
 }
