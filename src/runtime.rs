@@ -26,6 +26,7 @@ use crate::{
         ReturnAddress, UserPtr,
     },
     registry::Registry,
+    strings,
     symbols::Symbol,
     syntax::{Span, Syntax},
     value::{Cell, FIXNUM_SHIFT, TAG, Tag, UnpackedValue, Value, decode_flonum},
@@ -846,11 +847,9 @@ unsafe extern "C" fn add(vals: *const *const (), num_vals: u32, error: *mut Valu
         if let Some((x, y)) = args_to_flos(vals, num_vals) {
             return flo_to_val(x + y);
         }
-        let vals: Vec<_> = (0..num_vals)
-            // Can't easily wrap these in a ManuallyDrop, so we dec the rc.
-            .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
-            .collect();
-        match num::add_prim(vals) {
+        match num::add_prim(
+            (0..num_vals).map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read())),
+        ) {
             Ok(num) => Value::into_raw(Value::from(num)),
             Err(condition) => {
                 error.write(condition.into());
@@ -866,10 +865,10 @@ unsafe extern "C" fn sub(vals: *const *const (), num_vals: u32, error: *mut Valu
         if let Some((x, y)) = args_to_flos(vals, num_vals) {
             return flo_to_val(x - y);
         }
-        let vals: Vec<_> = (0..num_vals)
-            .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
-            .collect();
-        match num::sub_prim(&vals[0], vals[1..].iter().cloned()) {
+        match num::sub_prim(
+            Value::from_raw_inc_rc(vals.read()),
+            (1..num_vals).map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read())),
+        ) {
             Ok(num) => Value::into_raw(Value::from(num)),
             Err(condition) => {
                 error.write(condition.into());
@@ -885,10 +884,9 @@ unsafe extern "C" fn mul(vals: *const *const (), num_vals: u32, error: *mut Valu
         if let Some((x, y)) = args_to_flos(vals, num_vals) {
             return flo_to_val(x * y);
         }
-        let vals: Vec<_> = (0..num_vals)
-            .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
-            .collect();
-        match num::mul_prim(vals) {
+        match num::mul_prim(
+            (0..num_vals).map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read())),
+        ) {
             Ok(num) => Value::into_raw(Value::from(num)),
             Err(condition) => {
                 error.write(condition.into());
@@ -906,10 +904,10 @@ unsafe extern "C" fn div(vals: *const *const (), num_vals: u32, error: *mut Valu
         {
             return flo_to_val(x / y);
         }
-        let vals: Vec<_> = (0..num_vals)
-            .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
-            .collect();
-        match num::div_prim(&vals[0], vals[1..].iter().cloned()) {
+        match num::div_prim(
+            Value::from_raw_inc_rc(vals.read()),
+            (1..num_vals).map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read())),
+        ) {
             Ok(num) => Value::into_raw(Value::from(num)),
             Err(condition) => {
                 error.write(condition.into());
@@ -932,10 +930,9 @@ macro_rules! define_comparison_fn {
                     let fast: fn(f64, f64) -> bool = $fast;
                     return Value::into_raw(Value::from(fast(x, y)));
                 }
-                let vals: Vec<_> = (0..num_vals)
-                    .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
-                    .collect();
-                match num::$prim(vals) {
+                match num::$prim(
+                    (0..num_vals).map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read())),
+                ) {
                     Ok(res) => Value::into_raw(Value::from(res)),
                     Err(condition) => {
                         error.write(condition.into());
@@ -947,8 +944,43 @@ macro_rules! define_comparison_fn {
     };
 }
 
-define_comparison_fn!(equal, equal_prim, |x, y| x == y);
-define_comparison_fn!(greater, greater_prim, |x, y| x > y);
-define_comparison_fn!(greater_equal, greater_equal_prim, |x, y| x >= y);
-define_comparison_fn!(lesser, lesser_prim, |x, y| x < y);
-define_comparison_fn!(lesser_equal, lesser_equal_prim, |x, y| x <= y);
+define_comparison_fn!(eq, is_eq_prim, |x, y| x == y);
+define_comparison_fn!(greater, is_greater_prim, |x, y| x > y);
+define_comparison_fn!(greater_eq, is_greater_eq_prim, |x, y| x >= y);
+define_comparison_fn!(less, is_less_prim, |x, y| x < y);
+define_comparison_fn!(less_eq, is_less_eq_prim, |x, y| x <= y);
+
+macro_rules! define_str_comparison_fn {
+    ( $name:ident, $prim:ident ) => {
+        #[runtime_fn]
+        unsafe extern "C" fn $name(
+            vals: *const *const (),
+            num_vals: u32,
+            error: *mut Value,
+        ) -> *const () {
+            unsafe {
+                if num_vals < 2 {
+                    error.write(Exception::wrong_num_of_args(2, num_vals as usize).into());
+                    return Value::into_raw(Value::undefined());
+                }
+                match strings::$prim(
+                    Value::from_raw_inc_rc(vals.read()),
+                    Value::from_raw_inc_rc(vals.add(1).read()),
+                    (2..num_vals).map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read())),
+                ) {
+                    Ok(res) => Value::into_raw(Value::from(res)),
+                    Err(condition) => {
+                        error.write(condition.into());
+                        Value::into_raw(Value::undefined())
+                    }
+                }
+            }
+        }
+    };
+}
+
+define_str_comparison_fn!(str_eq, is_string_eq_prim);
+define_str_comparison_fn!(str_greater, is_string_greater_prim);
+define_str_comparison_fn!(str_greater_eq, is_string_greater_eq_prim);
+define_str_comparison_fn!(str_less, is_string_less_prim);
+define_str_comparison_fn!(str_less_eq, is_string_less_eq_prim);

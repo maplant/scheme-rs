@@ -24,6 +24,7 @@ pub mod proc;
 pub mod records;
 pub mod registry;
 pub mod runtime;
+pub mod sorting;
 pub mod stack;
 pub mod strings;
 pub mod symbols;

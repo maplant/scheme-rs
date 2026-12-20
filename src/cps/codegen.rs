@@ -136,11 +136,18 @@ pub(crate) struct RuntimeFunctions {
     f64_to_number: FuncId,
     mul: FuncId,
     div: FuncId,
-    equal: FuncId,
+    eq: FuncId,
     greater: FuncId,
-    greater_equal: FuncId,
-    lesser: FuncId,
-    lesser_equal: FuncId,
+    greater_eq: FuncId,
+    less: FuncId,
+    less_eq: FuncId,
+
+    // String primops:
+    str_eq: FuncId,
+    str_greater: FuncId,
+    str_greater_eq: FuncId,
+    str_less: FuncId,
+    str_less_eq: FuncId,
 }
 
 pub(crate) type JitContEntryFn = extern "C" fn(
@@ -824,9 +831,9 @@ impl CompilationUnit<'_, '_> {
                     | PrimOp::Sub
                     | PrimOp::Mul
                     | PrimOp::Equal
-                    | PrimOp::Lesser
+                    | PrimOp::Less
                     | PrimOp::Greater
-                    | PrimOp::LesserEqual
+                    | PrimOp::LessEqual
                     | PrimOp::GreaterEqual
             )
         {
@@ -960,11 +967,16 @@ impl CompilationUnit<'_, '_> {
             PrimOp::Sub => self.runtime_funcs.sub,
             PrimOp::Mul => self.runtime_funcs.mul,
             PrimOp::Div => self.runtime_funcs.div,
-            PrimOp::Equal => self.runtime_funcs.equal,
+            PrimOp::Equal => self.runtime_funcs.eq,
             PrimOp::Greater => self.runtime_funcs.greater,
-            PrimOp::GreaterEqual => self.runtime_funcs.greater_equal,
-            PrimOp::Lesser => self.runtime_funcs.lesser,
-            PrimOp::LesserEqual => self.runtime_funcs.lesser_equal,
+            PrimOp::GreaterEqual => self.runtime_funcs.greater_eq,
+            PrimOp::Less => self.runtime_funcs.less,
+            PrimOp::LessEqual => self.runtime_funcs.less_eq,
+            PrimOp::StrEqual => self.runtime_funcs.str_eq,
+            PrimOp::StrGreater => self.runtime_funcs.str_greater,
+            PrimOp::StrGreaterEqual => self.runtime_funcs.str_greater_eq,
+            PrimOp::StrLess => self.runtime_funcs.str_less,
+            PrimOp::StrLessEqual => self.runtime_funcs.str_less_eq,
             PrimOp::Cons => self.runtime_funcs.cons,
             PrimOp::List => self.runtime_funcs.list,
             PrimOp::Append => self.runtime_funcs.append,
@@ -1058,17 +1070,17 @@ impl CompilationUnit<'_, '_> {
         self.builder.seal_block(fixnum_block);
         match primop {
             PrimOp::Equal
-            | PrimOp::Lesser
+            | PrimOp::Less
             | PrimOp::Greater
-            | PrimOp::LesserEqual
+            | PrimOp::LessEqual
             | PrimOp::GreaterEqual => {
                 // Since both operands have their lowest bit set, we can
                 // compare them as i64s.
                 let cc = match primop {
                     PrimOp::Equal => IntCC::Equal,
-                    PrimOp::Lesser => IntCC::SignedLessThan,
+                    PrimOp::Less => IntCC::SignedLessThan,
                     PrimOp::Greater => IntCC::SignedGreaterThan,
-                    PrimOp::LesserEqual => IntCC::SignedLessThanOrEqual,
+                    PrimOp::LessEqual => IntCC::SignedLessThanOrEqual,
                     PrimOp::GreaterEqual => IntCC::SignedGreaterThanOrEqual,
                     _ => unreachable!(),
                 };
@@ -1177,15 +1189,15 @@ impl CompilationUnit<'_, '_> {
 
         match primop {
             PrimOp::Equal
-            | PrimOp::Lesser
+            | PrimOp::Less
             | PrimOp::Greater
-            | PrimOp::LesserEqual
+            | PrimOp::LessEqual
             | PrimOp::GreaterEqual => {
                 let cc = match primop {
                     PrimOp::Equal => FloatCC::Equal,
-                    PrimOp::Lesser => FloatCC::LessThan,
+                    PrimOp::Less => FloatCC::LessThan,
                     PrimOp::Greater => FloatCC::GreaterThan,
-                    PrimOp::LesserEqual => FloatCC::LessThanOrEqual,
+                    PrimOp::LessEqual => FloatCC::LessThanOrEqual,
                     PrimOp::GreaterEqual => FloatCC::GreaterThanOrEqual,
                     _ => unreachable!(),
                 };

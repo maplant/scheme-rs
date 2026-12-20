@@ -500,8 +500,12 @@ impl PrimOp {
     fn fold(self, vals: &[Value]) -> Option<Value> {
         use crate::{
             // lists::{car, cdr, list},
-            num::{add, div, equal, greater, greater_equal, lesser, lesser_equal, mul, sub},
+            num::{add, div, is_eq, is_greater, is_greater_eq, is_less, is_less_eq, mul, sub},
             proc::{ContBarrier, Procedure},
+            strings::{
+                is_string_eq, is_string_greater, is_string_greater_eq, is_string_less,
+                is_string_less_eq,
+            },
             value::{not, null_pred, pair_pred},
         };
 
@@ -516,11 +520,16 @@ impl PrimOp {
             Self::Mul => mul,
             Self::Sub => sub,
             Self::Div => div,
-            Self::Equal => equal,
-            Self::Greater => greater,
-            Self::GreaterEqual => greater_equal,
-            Self::Lesser => lesser,
-            Self::LesserEqual => lesser_equal,
+            Self::Equal => is_eq,
+            Self::Greater => is_greater,
+            Self::GreaterEqual => is_greater_eq,
+            Self::Less => is_less,
+            Self::LessEqual => is_less_eq,
+            Self::StrEqual => is_string_eq,
+            Self::StrGreater => is_string_greater,
+            Self::StrGreaterEqual => is_string_greater_eq,
+            Self::StrLess => is_string_less,
+            Self::StrLessEqual => is_string_less_eq,
             Self::Not => not,
             _ => return None,
         };

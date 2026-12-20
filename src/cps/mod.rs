@@ -125,8 +125,15 @@ pub enum PrimOp {
     Equal,
     Greater,
     GreaterEqual,
-    Lesser,
-    LesserEqual,
+    Less,
+    LessEqual,
+
+    // String primitive operators:
+    StrEqual,
+    StrGreater,
+    StrGreaterEqual,
+    StrLess,
+    StrLessEqual,
 
     // Boolean operators:
     Not,
@@ -170,8 +177,13 @@ impl PrimOp {
             Self::Equal => PrimOpInfo::new(1, true, true, false),
             Self::Greater => PrimOpInfo::new(1, true, true, false),
             Self::GreaterEqual => PrimOpInfo::new(1, true, true, false),
-            Self::Lesser => PrimOpInfo::new(1, true, true, false),
-            Self::LesserEqual => PrimOpInfo::new(1, true, true, false),
+            Self::Less => PrimOpInfo::new(1, true, true, false),
+            Self::LessEqual => PrimOpInfo::new(1, true, true, false),
+            Self::StrEqual => PrimOpInfo::new(1, true, true, false),
+            Self::StrGreater => PrimOpInfo::new(1, true, true, false),
+            Self::StrGreaterEqual => PrimOpInfo::new(1, true, true, false),
+            Self::StrLess => PrimOpInfo::new(1, true, true, false),
+            Self::StrLessEqual => PrimOpInfo::new(1, true, true, false),
             Self::Not => PrimOpInfo::new(1, false, false, false),
             #[cfg(feature = "continuation-marks")]
             Self::GetFrame => PrimOpInfo::new(1, false, false, true),

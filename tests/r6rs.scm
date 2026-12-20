@@ -644,3 +644,19 @@
 
 ;; 1. is an inexact number:
 (assert-equal? (inexact? 1.) #t)
+
+;; Sorting procedures:
+(assert-equal? (list-sort < '(3 5 2 1)) '(1 2 3 5))
+(assert-equal? (vector-sort < '#(3 5 2 1)) '#(1 2 3 5))
+(assert-equal? (list-sort string<? '("b" "c" "d" "a")) '("a" "b" "c" "d"))
+
+(let ((v (vector 3 5 2 1)))
+  (vector-sort! < v)
+  (assert-equal? v '#(1 2 3 5)))
+
+; Custom comparators:
+(let ()
+  (define (comp-head a b)
+    (< (car a) (car b)))
+  (assert-equal? (list-sort comp-head '((3 . 1) (5 . 2) (2 . 3) (1 . 4)))
+                 '((1 . 4) (2 . 3) (3 . 1) (5 . 2))))

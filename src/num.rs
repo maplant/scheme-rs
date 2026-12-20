@@ -2006,11 +2006,11 @@ pub fn exact(z: Number) -> Number {
 }
 
 #[define(name = "=", lib = "(rnrs base builtins (6))")]
-pub fn equal(#[rest_args] args: Value) -> Result<bool, Exception> {
-    equal_prim(iter(&args))
+pub fn is_eq(#[rest_args] args: Value) -> Result<bool, Exception> {
+    is_eq_prim(iter(&args))
 }
 
-pub(crate) fn equal_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
+pub(crate) fn is_eq_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
     let mut vals = vals.into_iter();
     if let Some(first) = vals.next() {
         let first: Number = first.try_to()?;
@@ -2025,11 +2025,11 @@ pub(crate) fn equal_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, 
 }
 
 #[define(name = "<", lib = "(rnrs base builtins (6))")]
-pub fn lesser(#[rest_args] args: Value) -> Result<bool, Exception> {
-    lesser_prim(iter(&args))
+pub fn is_less(#[rest_args] args: Value) -> Result<bool, Exception> {
+    is_less_prim(iter(&args))
 }
 
-pub(crate) fn lesser_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
+pub(crate) fn is_less_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
     let mut vals = vals.into_iter();
     if let Some(head) = vals.next() {
         let mut prev = head;
@@ -2052,11 +2052,11 @@ pub(crate) fn lesser_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool,
 }
 
 #[define(name = ">", lib = "(rnrs base builtins (6))")]
-pub fn greater(#[rest_args] args: Value) -> Result<bool, Exception> {
-    greater_prim(iter(&args))
+pub fn is_greater(#[rest_args] args: Value) -> Result<bool, Exception> {
+    is_greater_prim(iter(&args))
 }
 
-pub(crate) fn greater_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
+pub(crate) fn is_greater_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
     let mut vals = vals.into_iter();
     if let Some(head) = vals.next() {
         let mut prev = head;
@@ -2081,11 +2081,11 @@ pub(crate) fn greater_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool
 }
 
 #[define(name = "<=", lib = "(rnrs base builtins (6))")]
-pub fn lesser_equal(#[rest_args] args: Value) -> Result<bool, Exception> {
-    lesser_equal_prim(iter(&args))
+pub fn is_less_eq(#[rest_args] args: Value) -> Result<bool, Exception> {
+    is_less_eq_prim(iter(&args))
 }
 
-pub(crate) fn lesser_equal_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
+pub(crate) fn is_less_eq_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
     let mut vals = vals.into_iter();
     if let Some(head) = vals.next() {
         let mut prev = head;
@@ -2111,11 +2111,11 @@ pub(crate) fn lesser_equal_prim(vals: impl IntoIterator<Item = Value>) -> Result
 }
 
 #[define(name = ">=", lib = "(rnrs base builtins (6))")]
-pub fn greater_equal(#[rest_args] args: Value) -> Result<bool, Exception> {
-    greater_equal_prim(iter(&args))
+pub fn is_greater_eq(#[rest_args] args: Value) -> Result<bool, Exception> {
+    is_greater_eq_prim(iter(&args))
 }
 
-pub(crate) fn greater_equal_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
+pub(crate) fn is_greater_eq_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
     let mut vals = vals.into_iter();
     if let Some(head) = vals.next() {
         let mut prev = head;
@@ -2200,11 +2200,11 @@ pub(crate) fn mul_prim(vals: impl IntoIterator<Item = Value>) -> Result<Number, 
 
 #[define(name = "-", lib = "(rnrs base builtins (6))")]
 pub fn sub(arg1: Value, #[rest_args] args: Value) -> Result<Number, Exception> {
-    sub_prim(&arg1, iter(&args))
+    sub_prim(arg1, iter(&args))
 }
 
 pub(crate) fn sub_prim(
-    val1: &Value,
+    val1: Value,
     vals: impl IntoIterator<Item = Value>,
 ) -> Result<Number, Exception> {
     let mut val1: Number = val1.try_to()?;
@@ -2222,11 +2222,11 @@ pub(crate) fn sub_prim(
 
 #[define(name = "/", lib = "(rnrs base builtins (6))")]
 pub fn div(arg1: Value, #[rest_args] args: Value) -> Result<Number, Exception> {
-    div_prim(&arg1, iter(&args))
+    div_prim(arg1, iter(&args))
 }
 
 pub(crate) fn div_prim(
-    val1: &Value,
+    val1: Value,
     vals: impl IntoIterator<Item = Value>,
 ) -> Result<Number, Exception> {
     let val1: Number = val1.try_to()?;

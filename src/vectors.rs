@@ -7,7 +7,7 @@ use crate::{
     exceptions::Exception,
     fmt::Formatter,
     gc::Trace,
-    lists::{List, iter, slice_to_list},
+    lists::{List, iter, slice_to_list, slice_to_list_mutable},
     records::{Embeddable, Embedded, Record, RecordTypeDescriptor},
     registry::define,
     value::Value,
@@ -83,6 +83,16 @@ impl Vector {
         handle.get(index).cloned()
     }
 
+    pub fn as_mut_slice(&self) -> Result<MappedRwLockWriteGuard<'_, [Value]>, Exception> {
+        if self.0.mutable {
+            Ok(RwLockWriteGuard::map(self.0.vec.write(), |vec| {
+                vec.as_mut_slice()
+            }))
+        } else {
+            Err(Exception::error("vector is not mutable"))
+        }
+    }
+
     pub fn first(&self) -> Option<Value> {
         let handle = self.0.vec.read();
         handle.first().cloned()
@@ -97,6 +107,10 @@ impl Vector {
 
     pub fn to_list(&self) -> Value {
         slice_to_list(&self.0.vec.read())
+    }
+
+    pub fn to_list_mut(&self) -> Value {
+        slice_to_list_mutable(&self.0.vec.read())
     }
 
     pub fn clone_inner_vec(&self) -> Vec<Value> {

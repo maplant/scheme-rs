@@ -255,6 +255,7 @@ impl<V> FromIterator<V> for List
 where
     V: Into<Value>,
 {
+    #[inline]
     fn from_iter<T: IntoIterator<Item = V>>(iter: T) -> Self {
         let items = iter.into_iter().map(Into::into).collect::<Vec<_>>();
         let mut head = Value::null();
@@ -329,10 +330,16 @@ pub fn split_list(list: Value, at: usize) -> Result<(Value, Value), Exception> {
 
 /// Convert a slice of values to a proper list
 pub fn slice_to_list(items: &[Value]) -> Value {
-    match items {
-        [] => Value::null(),
-        [head, tail @ ..] => Value::from(Pair::immutable(head.clone(), slice_to_list(tail))),
-    }
+    items.iter().rev().fold(Value::null(), |cdr, car| {
+        Value::from(Pair::immutable(car.clone(), cdr))
+    })
+}
+
+/// Convert a slice of values to a proper mutable list
+pub fn slice_to_list_mutable(items: &[Value]) -> Value {
+    items.iter().rev().fold(Value::null(), |cdr, car| {
+        Value::from(Pair::mutable(car.clone(), cdr))
+    })
 }
 
 pub fn list_to_vec(curr: &Value, out: &mut Vec<Value>) {

@@ -629,8 +629,12 @@ impl Procedure {
     pub(crate) fn to_primop(&self) -> Option<PrimOp> {
         use crate::{
             lists::{append_builtin, car, cdr, cons, list},
-            num::{add, div, equal, greater, greater_equal, lesser, lesser_equal, mul, sub},
+            num::{add, div, is_eq, is_greater, is_greater_eq, is_less, is_less_eq, mul, sub},
             proc::{BridgePtr, FuncPtr::Bridge},
+            strings::{
+                is_string_eq, is_string_greater, is_string_greater_eq, is_string_less,
+                is_string_less_eq,
+            },
             value::{not, null_pred, pair_pred},
         };
         use std::ptr::fn_addr_eq;
@@ -640,11 +644,16 @@ impl Procedure {
             (sub, PrimOp::Sub),
             (mul, PrimOp::Mul),
             (div, PrimOp::Div),
-            (equal, PrimOp::Equal),
-            (greater, PrimOp::Greater),
-            (greater_equal, PrimOp::GreaterEqual),
-            (lesser, PrimOp::Lesser),
-            (lesser_equal, PrimOp::LesserEqual),
+            (is_eq, PrimOp::Equal),
+            (is_greater, PrimOp::Greater),
+            (is_greater_eq, PrimOp::GreaterEqual),
+            (is_less, PrimOp::Less),
+            (is_less_eq, PrimOp::LessEqual),
+            (is_string_eq, PrimOp::StrEqual),
+            (is_string_greater, PrimOp::StrGreater),
+            (is_string_greater_eq, PrimOp::StrGreaterEqual),
+            (is_string_less, PrimOp::StrLess),
+            (is_string_less_eq, PrimOp::StrLessEqual),
             (list, PrimOp::List),
             (append_builtin, PrimOp::Append),
             (cons, PrimOp::Cons),

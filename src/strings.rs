@@ -97,11 +97,20 @@ pub fn string_ref(string: Embedded<String>, k: usize) -> Result<char> {
 
 #[define(name = "string=?", lib = "(rnrs base builtins (6))")]
 pub fn is_string_eq(
-    string_1: Embedded<String>,
+    string_1: Value,
     string_2: Value,
     #[rest_args] string_n: Value,
 ) -> Result<bool> {
-    for string_n in [string_2.clone()].into_iter().chain(iter(&string_n)) {
+    is_string_eq_prim(string_1, string_2, iter(&string_n))
+}
+
+pub(crate) fn is_string_eq_prim(
+    string_1: Value,
+    string_2: Value,
+    string_n: impl IntoIterator<Item = Value>,
+) -> Result<bool> {
+    let string_1 = string_1.try_to::<Embedded<String>>()?;
+    for string_n in [string_2.clone()].into_iter().chain(string_n) {
         let string_n: Embedded<String> = string_n.try_into()?;
         if *string_1 != *string_n {
             return Ok(false);
@@ -112,12 +121,20 @@ pub fn is_string_eq(
 
 #[define(name = "string<?", lib = "(rnrs base builtins (6))")]
 pub fn is_string_less(
-    string_1: Embedded<String>,
+    string_1: Value,
     string_2: Value,
     #[rest_args] string_n: Value,
 ) -> Result<bool> {
-    let mut prev_string = string_1;
-    for string_n in [string_2.clone()].into_iter().chain(iter(&string_n)) {
+    is_string_less_prim(string_1, string_2, iter(&string_n))
+}
+
+pub(crate) fn is_string_less_prim(
+    string_1: Value,
+    string_2: Value,
+    string_n: impl IntoIterator<Item = Value>,
+) -> Result<bool> {
+    let mut prev_string = string_1.try_to::<Embedded<String>>()?;
+    for string_n in [string_2.clone()].into_iter().chain(string_n) {
         let string_n: Embedded<String> = string_n.try_into()?;
         if *prev_string >= *string_n {
             return Ok(false);
@@ -129,12 +146,20 @@ pub fn is_string_less(
 
 #[define(name = "string>?", lib = "(rnrs base builtins (6))")]
 pub fn is_string_greater(
-    string_1: Embedded<String>,
+    string_1: Value,
     string_2: Value,
     #[rest_args] string_n: Value,
 ) -> Result<bool> {
-    let mut prev_string = string_1;
-    for string_n in [string_2.clone()].into_iter().chain(iter(&string_n)) {
+    is_string_greater_prim(string_1, string_2, iter(&string_n))
+}
+
+pub(crate) fn is_string_greater_prim(
+    string_1: Value,
+    string_2: Value,
+    string_n: impl IntoIterator<Item = Value>,
+) -> Result<bool> {
+    let mut prev_string = string_1.try_to::<Embedded<String>>()?;
+    for string_n in [string_2.clone()].into_iter().chain(string_n) {
         let string_n: Embedded<String> = string_n.try_into()?;
         if *prev_string <= *string_n {
             return Ok(false);
@@ -145,13 +170,21 @@ pub fn is_string_greater(
 }
 
 #[define(name = "string<=?", lib = "(rnrs base builtins (6))")]
-pub fn is_string_less_equal(
-    string_1: Embedded<String>,
+pub fn is_string_less_eq(
+    string_1: Value,
     string_2: Value,
     #[rest_args] string_n: Value,
 ) -> Result<bool> {
-    let mut prev_string = string_1;
-    for string_n in [string_2.clone()].into_iter().chain(iter(&string_n)) {
+    is_string_less_eq_prim(string_1, string_2, iter(&string_n))
+}
+
+pub(crate) fn is_string_less_eq_prim(
+    string_1: Value,
+    string_2: Value,
+    string_n: impl IntoIterator<Item = Value>,
+) -> Result<bool> {
+    let mut prev_string = string_1.try_to::<Embedded<String>>()?;
+    for string_n in [string_2.clone()].into_iter().chain(string_n) {
         let string_n: Embedded<String> = string_n.try_into()?;
         if *prev_string > *string_n {
             return Ok(false);
@@ -162,13 +195,21 @@ pub fn is_string_less_equal(
 }
 
 #[define(name = "string>=?", lib = "(rnrs base builtins (6))")]
-pub fn is_string_greater_equal(
-    string_1: Embedded<String>,
+pub fn is_string_greater_eq(
+    string_1: Value,
     string_2: Value,
     #[rest_args] string_n: Value,
 ) -> Result<bool> {
-    let mut prev_string = string_1;
-    for string_n in [string_2.clone()].into_iter().chain(iter(&string_n)) {
+    is_string_greater_eq_prim(string_1, string_2, iter(&string_n))
+}
+
+pub(crate) fn is_string_greater_eq_prim(
+    string_1: Value,
+    string_2: Value,
+    string_n: impl Iterator<Item = Value>,
+) -> Result<bool> {
+    let mut prev_string = string_1.try_to::<Embedded<String>>()?;
+    for string_n in [string_2.clone()].into_iter().chain(string_n) {
         let string_n: Embedded<String> = string_n.try_into()?;
         if *prev_string < *string_n {
             return Ok(false);
@@ -185,7 +226,7 @@ pub fn substring(string: Embedded<String>, start: usize, end: usize) -> Result<S
             "start {start} is greater than end {end}"
         )));
     }
-    Ok(string.chars().skip(start).take(end).collect())
+    Ok(string.chars().skip(start).take(end - start).collect())
 }
 
 #[define(name = "string-append", lib = "(rnrs base builtins (6))")]
