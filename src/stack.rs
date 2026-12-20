@@ -10,6 +10,7 @@ use crate::{
 };
 use std::{
     cell::UnsafeCell,
+    mem,
     ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -141,6 +142,10 @@ unsafe impl Send for StackRecord {}
 unsafe impl Sync for StackRecord {}
 
 impl StackRecord {
+    pub(crate) const LEN_OFFSET: usize = mem::offset_of!(Self, len);
+    pub(crate) const CAP_OFFSET: usize = mem::offset_of!(Self, cap);
+    pub(crate) const SEGMENT_OFFSET: usize = mem::offset_of!(Self, segment);
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
