@@ -340,6 +340,9 @@ fn make_jit_module() -> JITModule {
     // Cranelift's tail call implementation requires frame pointers:
     flag_builder.set("preserve_frame_pointers", "true").unwrap();
 
+    let verify = cfg!(debug_assertions).to_string();
+    flag_builder.set("enable_verifier", &verify).unwrap();
+
     let isa_builder = cranelift_native::builder().unwrap_or_else(|msg| {
         panic!("host machine is not supported: {msg}");
     });
