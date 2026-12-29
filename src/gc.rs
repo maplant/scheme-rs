@@ -961,6 +961,23 @@ where
     }
 }
 
+unsafe impl<T> Trace for std::sync::OnceLock<T>
+where
+    T: GcOrTrace,
+{
+    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
+        if let Some(val) = self.get() {
+            unsafe { val.visit_or_recurse(visitor) };
+        }
+    }
+
+    unsafe fn finalize(&mut self) {
+        if let Some(val) = self.get_mut() {
+            unsafe { val.finalize_or_skip() };
+        }
+    }
+}
+
 #[define(name = "gc-header-size", lib = "(runtime (1))")]
 pub fn gc_header_size() -> usize {
     HEADER_SIZE
