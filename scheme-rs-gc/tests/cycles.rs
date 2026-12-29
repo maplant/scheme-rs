@@ -1,5 +1,4 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::any::TypeId;
 
 use scheme_rs_gc::{HeapObject, VTable, collect_garbage, init_gc, shutdown_gc, unroot};
 
@@ -9,24 +8,22 @@ struct Node {
 
 static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
-fn node_vtable() -> VTable {
-    VTable {
-        visit_children: |data, visitor| unsafe {
-            if let Some(next) = (*(data as *const Node)).next {
-                visitor(next);
-            }
-        },
-        finalize: |_| {
-            FINALIZED.fetch_add(1, Ordering::Relaxed);
-        },
-    }
-}
+static NODE_VTABLE: VTable = VTable {
+    visit_children: |data, visitor| unsafe {
+        if let Some(next) = (*(data as *const Node)).next {
+            visitor(next);
+        }
+    },
+    finalize: |_| {
+        FINALIZED.fetch_add(1, Ordering::Relaxed);
+    },
+};
 
 fn new_node() -> HeapObject {
     let data = HeapObject::alloc(Node { next: None });
     unsafe {
         let obj = HeapObject::from_data(data);
-        unroot(obj, TypeId::of::<Node>(), node_vtable);
+        unroot(obj, &NODE_VTABLE);
         obj
     }
 }

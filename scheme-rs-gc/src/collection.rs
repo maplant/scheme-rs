@@ -4,7 +4,6 @@
 
 use std::{
     alloc::Layout,
-    any::TypeId,
     cell::{Cell, UnsafeCell},
     fmt::{self, Debug, Formatter},
     mem::take,
@@ -16,7 +15,7 @@ use std::{
 };
 
 use parking_lot::{Condvar, Mutex};
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashSet as HashSet;
 
 use crate::{
     Reclaimer,
@@ -337,24 +336,15 @@ unsafe impl Sync for HeapObject {}
 /// `obj` is allocated by the allocator in this crate.
 /// It contains a GcHeader not yet linked, and is followed by the
 /// object's data, which stays valid until the collector frees it. The
-/// collector may visit and free the object from its own thread. `obj.header.vtable`
-/// builds the vtable for `type_id`; the first one registered for a `type_id`
-/// is used for every later object of it.
+/// collector may visit and free the object from its own thread. `vtable` is the
+/// vtable for the object's data.
 #[inline]
-pub unsafe fn unroot(obj: HeapObject, type_id: TypeId, vtable: fn() -> VTable) {
+pub unsafe fn unroot(obj: HeapObject, vtable: &'static VTable) {
     let header = unsafe { obj.as_ptr() };
 
     let mut heap = HEAP.lock();
 
     unsafe {
-        let vtable = heap
-            .vtables
-            .get_or_insert_with(HashMap::default)
-            .entry(type_id)
-            // This technically doesn't have to be a leak, we could just use
-            // unsafe, but this plays nicely with the rust typesystem
-            .or_insert_with(|| Box::leak(Box::new(vtable())));
-
         (*header).vtable = vtable;
 
         match heap.head {
@@ -380,7 +370,6 @@ struct Heap {
     epoch: usize,
     force_collection: bool,
     shutdown: bool,
-    vtables: Option<HashMap<TypeId, &'static VTable>>,
 }
 
 impl Heap {
@@ -392,7 +381,6 @@ impl Heap {
             epoch: 0,
             force_collection: false,
             shutdown: false,
-            vtables: None,
         }
     }
 
