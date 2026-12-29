@@ -1,5 +1,3 @@
-#![cfg(not(loom))]
-
 use core::sync::atomic::Ordering;
 use std::any::TypeId;
 

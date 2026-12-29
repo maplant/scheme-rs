@@ -1,5 +1,3 @@
-#![cfg(not(loom))]
-
 use core::alloc::Layout;
 
 use scheme_rs_gc::{BLOCK_SIZE, HeapObject, budget, set_heap_size};

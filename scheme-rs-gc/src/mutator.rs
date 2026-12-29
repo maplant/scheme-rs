@@ -1,11 +1,11 @@
 use core::{alloc::Layout, mem::take, ptr::NonNull};
+use std::sync::atomic::Ordering;
 
 use allocator_api2::alloc::{AllocError, Allocator, Global};
 
 use crate::{
     Heap, ObjectModel,
     region::{ALL_LINES, LINE_SIZE, MIN_SIZE, OwnedBlock, Region, is_large, take_hole},
-    sync::Ordering,
 };
 
 /// Bump window over the holes of one block.

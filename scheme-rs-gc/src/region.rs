@@ -6,13 +6,12 @@ use core::{
 
 use allocator_api2::alloc::{AllocError, Allocator};
 
-// A static, so it cannot be a loom atomic; it only numbers heaps.
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::large::LargeSpace;
 use crate::large::PAGE;
-use crate::sync::{AtomicU8, Ordering};
 
 pub const BLOCK_SIZE: usize = 32 * 1024;
 pub const LINE_SIZE: usize = 256;
@@ -271,12 +270,6 @@ impl<A: Allocator> Region<A> {
             let prev = self.line(id, line).fetch_sub(1, Ordering::Relaxed);
             debug_assert!(prev > 0, "line {line} count underflow");
         }
-    }
-
-    #[cfg(all(test, loom))]
-    pub(crate) fn line_count(&self, token: &ReclaimerToken, id: BlockId, line: usize) -> u8 {
-        self.check_token(token);
-        self.line(id, line).load(Ordering::Relaxed)
     }
 
     /// Lines with no live objects, for the block's holder.
