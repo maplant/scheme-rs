@@ -57,7 +57,7 @@ unsafe impl Embeddable for VectorInner<Value> {
         let v_read = self.vec.read();
         hasher.write_usize(v_read.len());
         for val in v_read.iter() {
-            val.equal_hash(recursive, &mut DynHasher(hasher));
+            val.equal_hash_inner(recursive, &mut DynHasher(hasher));
         }
     }
 }

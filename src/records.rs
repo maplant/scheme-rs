@@ -674,8 +674,16 @@ impl Record {
     }
 
     pub fn equal_hash<H: Hasher>(&self, recursive: &mut IndexSet<Value>, hasher: &mut H) {
+        self.equal_hash_inner(recursive, &mut crate::DynHasher(hasher));
+    }
+
+    pub(crate) fn equal_hash_inner(
+        &self,
+        recursive: &mut IndexSet<Value>,
+        hasher: &mut crate::DynHasher<'_>,
+    ) {
         if let Some(vtable) = self.0.rtd.embedded_vtable {
-            (vtable.equal_hash)(self.0.embedded_ptr().unwrap(), recursive, hasher)
+            (vtable.equal_hash)(self.0.embedded_ptr().unwrap(), recursive, hasher.0)
         } else {
             Gc::as_ptr(&self.0).hash(hasher)
         }

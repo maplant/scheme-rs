@@ -52,7 +52,7 @@ impl<L, R> Either<L, R> {
     }
 }
 
-struct DynHasher<'a>(&'a mut dyn Hasher);
+pub(crate) struct DynHasher<'a>(pub(crate) &'a mut dyn Hasher);
 
 impl Hasher for DynHasher<'_> {
     fn finish(&self) -> u64 {
