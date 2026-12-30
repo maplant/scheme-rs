@@ -1,6 +1,8 @@
 use core::{alloc::Layout, marker::PhantomData, ptr::NonNull};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use allocator_api2::alloc::{AllocError, Allocator, Global};
+use parking_lot::Mutex;
 
 use crate::{
     Mutator, ObjectModel, Reclaimer,
@@ -8,7 +10,6 @@ use crate::{
     large::Run,
     reclaimer::ReclaimerState,
     region::{ALL_LINES, BLOCK_SIZE, OwnedBlock, Region, State},
-    sync::{AtomicUsize, Mutex, Ordering, lock},
 };
 
 /// An Immix heap of 32KB blocks divided into 256B lines, in one region
@@ -98,8 +99,8 @@ impl<M: ObjectModel, A: Allocator> Heap<M, A> {
 
     pub fn stats(&self) -> HeapStats {
         HeapStats {
-            free_blocks: lock(&self.free).len(),
-            recycled_blocks: lock(&self.recycled).len(),
+            free_blocks: self.free.lock().len(),
+            recycled_blocks: self.recycled.lock().len(),
             bytes_allocated: self.bytes_allocated.load(Ordering::Relaxed),
             overflow_bytes: self.overflow_bytes.load(Ordering::Relaxed),
             large_objects: self.large_objects.load(Ordering::Relaxed),
@@ -110,7 +111,7 @@ impl<M: ObjectModel, A: Allocator> Heap<M, A> {
 
     /// A block to bump into and its free lines. Recycled blocks first.
     pub(crate) fn acquire(&self) -> Result<(OwnedBlock, u128), AllocError> {
-        if let Some((block, holes)) = lock(&self.recycled).pop() {
+        if let Some((block, holes)) = self.recycled.lock().pop() {
             self.region
                 .moved(&block, &[State::Recycled], State::MutatorOwned);
             return Ok((block, holes));
@@ -120,7 +121,7 @@ impl<M: ObjectModel, A: Allocator> Heap<M, A> {
 
     /// A block with every line free.
     pub(crate) fn acquire_clean(&self) -> Result<OwnedBlock, AllocError> {
-        let mut lock = lock(&self.free);
+        let mut lock = self.free.lock();
 
         if self.claim_space(BLOCK_SIZE).is_ok() {
             let block = lock.pop().ok_or(AllocError)?;
@@ -136,7 +137,7 @@ impl<M: ObjectModel, A: Allocator> Heap<M, A> {
     pub(crate) fn retire(&self, block: OwnedBlock) {
         self.region
             .moved(&block, &[State::MutatorOwned], State::Full);
-        lock(&self.retired).push(block);
+        self.retired.lock().push(block);
     }
 
     pub(crate) fn claim_space(&self, bytes: usize) -> Result<(), AllocError> {
