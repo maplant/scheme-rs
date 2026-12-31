@@ -33,7 +33,7 @@ use crate::{
     registry::Registry,
     symbols::Symbol,
     syntax::{Span, Syntax, parse::Parser},
-    value::{Cell, CellInner, FIXNUM_SHIFT, TAG, Tag, UnpackedValue, Value, decode_flonum},
+    value::{Cell, FIXNUM_SHIFT, TAG, Tag, UnpackedValue, Value, decode_flonum},
 };
 use cranelift_jit::{ArenaMemoryProvider, JITModule};
 use parking_lot::Mutex;
@@ -556,15 +556,6 @@ unsafe extern "C" fn park<'gc>(
 unsafe extern "C" fn alloc_cell(exec: *mut Execution) -> *const () {
     let scope = unsafe { &scope_of(exec) };
     Value::into_raw(Cell::new(scope, Value::undefined()).into_value())
-}
-
-/// Read the value of a Cell.
-#[runtime_fn]
-unsafe extern "C" fn read_cell(cell: *const ()) -> *const () {
-    unsafe {
-        let cell = &*(cell.map_addr(|raw| raw & !TAG) as *const CellInner);
-        Value::into_raw(cell.0.get())
-    }
 }
 
 /// Create a boxed application.

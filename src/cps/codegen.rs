@@ -106,7 +106,6 @@ pub(crate) struct RuntimeFunctions {
     pop_return_address: FuncId,
     patch_env_slot: FuncId,
     alloc_cell: FuncId,
-    read_cell: FuncId,
     store: FuncId,
     error_unbound_variable: FuncId,
     raise_rt: FuncId,
@@ -1456,11 +1455,11 @@ impl CompilationUnit<'_, '_> {
             _ => unreachable!(),
         };
 
-        let read_cell = self
-            .module
-            .declare_func_in_func(self.runtime_funcs.read_cell, self.builder.func);
-        let call = self.builder.ins().call(read_cell, &[cell]);
-        let cell_value = self.builder.inst_results(call)[0];
+        let cell_ptr = self.builder.ins().band_imm_s(cell, !(TAG as i64));
+        let cell_value =
+            self.builder
+                .ins()
+                .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr);
 
         // Check if the cell is undefined:
         let cond = self
@@ -1470,6 +1469,7 @@ impl CompilationUnit<'_, '_> {
 
         let undefined_block = self.builder.create_block();
         let defined_block = self.builder.create_block();
+        self.builder.set_cold_block(undefined_block);
 
         self.builder
             .ins()

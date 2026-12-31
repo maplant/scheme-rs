@@ -807,8 +807,10 @@ unsafe impl<'gc> Trace for Value<'gc> {
 }
 
 #[derive(Trace)]
-#[repr(align(16))]
+#[repr(C, align(16))]
 pub(crate) struct CellInner<'gc>(pub(crate) ValueSlot<'gc>);
+
+const _: () = assert!(size_of::<CellInner<'_>>() == 16 && align_of::<CellInner<'_>>() == 16);
 
 /// A Cell is a value that is mutable, essentially a variable.
 #[derive(Clone, Trace)]
