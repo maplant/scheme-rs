@@ -19,6 +19,7 @@ use crate::{
         analysis::{Escaping, FreeVariables, Liveness, closed_lambdas},
     },
     gc::Mutator,
+    lists::{PAIR_CAR_OFFSET, PAIR_CDR_OFFSET},
     proc::{
         Execution, FuncPtr, ProcDebugInfo, Procedure, ProcedureInner, ReturnAddress,
         RootedProcedure, UserPtr,
@@ -752,21 +753,7 @@ impl CompilationUnit<'_, '_> {
                 .builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, arg, NULL_VALUE as i64),
-            PrimOp::IsPair => {
-                let tag = self
-                    .builder
-                    .ins()
-                    .band_imm_s(arg, (TAG & !(Tag::IPair as usize)) as i64);
-                let is_pair_tag =
-                    self.builder
-                        .ins()
-                        .icmp_imm_s(IntCC::Equal, tag, Tag::Pair as i64);
-                let is_not_null =
-                    self.builder
-                        .ins()
-                        .icmp_imm_s(IntCC::NotEqual, arg, NULL_VALUE as i64);
-                self.builder.ins().band(is_pair_tag, is_not_null)
-            }
+            PrimOp::IsPair => emit_is_pair(&mut self.builder, arg),
             _ => unreachable!(),
         };
         let true_val = self.builder.ins().iconst(types::I64, TRUE_VALUE as i64);
@@ -816,6 +803,17 @@ impl CompilationUnit<'_, '_> {
                 primop,
                 lhs,
                 rhs,
+                dest,
+                cexpr,
+                deferred_procs,
+                deferred_local_conts,
+            );
+        } else if let [arg] = arg_vals[..]
+            && matches!(primop, PrimOp::Car | PrimOp::Cdr)
+        {
+            self.fast_pair_access_codegen(
+                primop,
+                arg,
                 dest,
                 cexpr,
                 deferred_procs,
@@ -1032,6 +1030,63 @@ impl CompilationUnit<'_, '_> {
         }
 
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fast_pair_access_codegen(
+        &mut self,
+        primop: PrimOp,
+        arg: Value,
+        dest: Local,
+        cexpr: Cps,
+        deferred_procs: &mut Vec<ProcedureBundle>,
+        deferred_local_conts: &mut Vec<ProcedureBundle>,
+    ) {
+        let is_pair = emit_is_pair(&mut self.builder, arg);
+
+        let fast_block = self.builder.create_block();
+        let slow_block = self.builder.create_block();
+        let merge_block = self.builder.create_block();
+        self.builder.set_cold_block(slow_block);
+        self.builder.append_block_param(merge_block, types::I64);
+
+        self.builder
+            .ins()
+            .brif(is_pair, fast_block, &[], slow_block, &[]);
+
+        self.builder.switch_to_block(fast_block);
+        self.builder.seal_block(fast_block);
+        let ptr = self.builder.ins().band_imm_s(arg, !(TAG as i64));
+        let offset = if matches!(primop, PrimOp::Car) {
+            PAIR_CAR_OFFSET
+        } else {
+            PAIR_CDR_OFFSET
+        };
+        let slot_ptr = if offset == 0 {
+            ptr
+        } else {
+            self.builder.ins().iadd_imm_s(ptr, offset as i64)
+        };
+        let val = self
+            .builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), slot_ptr);
+        self.builder
+            .ins()
+            .jump(merge_block, &[BlockArg::Value(val)]);
+
+        self.builder.switch_to_block(slow_block);
+        self.builder.seal_block(slow_block);
+        let slow_val = self.slow_primop_codegen(primop, &[arg]);
+        self.builder
+            .ins()
+            .jump(merge_block, &[BlockArg::Value(slow_val)]);
+
+        self.builder.switch_to_block(merge_block);
+        self.builder.seal_block(merge_block);
+        let result = self.builder.block_params(merge_block)[0];
+        self.live.bind(dest, IrValue::Owned(result));
+        self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2599,17 +2654,6 @@ impl ProcedureBundle {
             }
         } else {
             // Slow path: some required arguments live in the argn list.
-            // TODO: car/cdr functions that do not error.
-            let car = module.declare_func_in_func(runtime_funcs.car, builder.func);
-            let cdr = module.declare_func_in_func(runtime_funcs.cdr, builder.func);
-
-            let scratch_slot = builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                8,
-                align_of::<SchemeValue>().trailing_zeros() as u8,
-            ));
-            let scratch_addr = builder.ins().stack_addr(types::I64, scratch_slot, 0);
-
             let raise_block = builder.create_block();
 
             // Check every direct slot for undefined:
@@ -2627,23 +2671,27 @@ impl ProcedureBundle {
             // Extract the required arguments from the argn list
             let argn = arg_slots[crate::proc::MAX_DIRECT_ARGS];
             let mut extracted = Vec::new();
-            let exec = builder.ins().get_pinned_reg(types::I64);
             let mut cur = argn;
             for _ in crate::proc::MAX_DIRECT_ARGS..num_required {
-                let is_null = builder
-                    .ins()
-                    .icmp_imm_s(IntCC::Equal, cur, NULL_VALUE as i64);
+                let is_pair = emit_is_pair(&mut builder, cur);
                 let cont_block = builder.create_block();
                 builder
                     .ins()
-                    .brif(is_null, raise_block, &[], cont_block, &[]);
+                    .brif(is_pair, cont_block, &[], raise_block, &[]);
 
                 builder.switch_to_block(cont_block);
                 builder.seal_block(cont_block);
-                let call = builder.ins().call(car, &[cur, scratch_addr, exec]);
-                extracted.push(builder.inst_results(call)[0]);
-                let call = builder.ins().call(cdr, &[cur, scratch_addr, exec]);
-                cur = builder.inst_results(call)[0];
+                let ptr = builder.ins().band_imm_s(cur, !(TAG as i64));
+                let cdr_ptr = builder.ins().iadd_imm_s(ptr, PAIR_CDR_OFFSET as i64);
+                let car_val = builder
+                    .ins()
+                    .atomic_load(types::I64, MemFlagsData::trusted(), ptr);
+                let cdr_val =
+                    builder
+                        .ins()
+                        .atomic_load(types::I64, MemFlagsData::trusted(), cdr_ptr);
+                extracted.push(car_val);
+                cur = cdr_val;
             }
 
             let rest = if variadic {
@@ -2742,4 +2790,18 @@ impl ProcedureBundle {
         module.define_function(self.func_id, &mut ctx).unwrap();
         module.clear_context(&mut ctx);
     }
+}
+
+fn emit_is_pair(builder: &mut FunctionBuilder, val: Value) -> Value {
+    let tag = builder
+        .ins()
+        .band_imm_s(val, (TAG & !(Tag::IPair as usize)) as i64);
+    let is_pair_tag = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, tag, Tag::Pair as i64);
+    let is_not_null = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, val, NULL_VALUE as i64);
+
+    builder.ins().band(is_pair_tag, is_not_null)
 }

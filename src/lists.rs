@@ -1,6 +1,11 @@
 //! Scheme pairs and lists.
 
-use std::{marker::PhantomData, mem::ManuallyDrop, num::NonZeroUsize, ptr::NonNull};
+use std::{
+    marker::PhantomData,
+    mem::{ManuallyDrop, offset_of},
+    num::NonZeroUsize,
+    ptr::NonNull,
+};
 
 use hashbrown::HashSet;
 use scheme_rs_gc::HeapObject;
@@ -14,7 +19,7 @@ use crate::{
 };
 
 #[derive(Trace)]
-#[repr(align(16))]
+#[repr(C, align(16))]
 pub(crate) struct PairInner<'gc> {
     /// The head of the pair
     pub(crate) car: ValueSlot<'gc>,
@@ -22,7 +27,11 @@ pub(crate) struct PairInner<'gc> {
     pub(crate) cdr: ValueSlot<'gc>,
 }
 
+pub(crate) const PAIR_CAR_OFFSET: usize = offset_of!(PairInner<'static>, car);
+pub(crate) const PAIR_CDR_OFFSET: usize = offset_of!(PairInner<'static>, cdr);
+
 const _: () = assert!(size_of::<PairInner<'_>>() == 16);
+const _: () = assert!(PAIR_CAR_OFFSET == 0 && PAIR_CDR_OFFSET == 8);
 
 /// A pair of Scheme [Values](Value). Has a head (the [car](Pair::car())) and a
 /// tail (the [cdr](Pair::cdr())).
@@ -701,5 +710,60 @@ mod pair_tests {
         let setup = "(define x (cons 1 '(2)))";
         let code = "(set-cdr! x '(3))";
         assert_eq!(barriers_during(setup, code), 1);
+    }
+}
+
+#[cfg(all(test, not(feature = "async")))]
+mod jit_pair_tests {
+    use super::Pair;
+    use crate::{env::TopLevelEnvironment, gc::Mutator, runtime::Runtime};
+
+    #[test]
+    fn jit_car_cdr_and_argn_edge_cases() {
+        let m = &mut Runtime::handle().mutator();
+        let env = TopLevelEnvironment::new_repl();
+        env.import(m, "(rnrs)").unwrap();
+
+        let eval = |m: &mut Mutator, code: &str| env.eval(m, false, code);
+
+        // Immutable quoted pair
+        let out = eval(m, "(equal? (list (car '(1 . 2)) (cdr '(1 . 2))) '(1 2))")
+            .unwrap()
+            .pop()
+            .unwrap();
+        m.enter(|scope| assert!(out.read(scope).is_true()));
+
+        // Mutated let binding (CPS reads the Cell before calling car/cdr)
+        let out = eval(
+            m,
+            "(let ((x (cons 1 2))) (set! x (cons 3 4)) (list (car x) (cdr x)))",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        m.enter(|scope| {
+            let p = out.read(scope).cast::<Pair>().unwrap();
+            assert_eq!(i64::try_from(p.car()).unwrap(), 3);
+            assert_eq!(
+                i64::try_from(p.cdr().cast::<Pair>().unwrap().car()).unwrap(),
+                4
+            );
+        });
+
+        // Type errors go through slow path
+        assert!(eval(m, "(car '())").is_err());
+        assert!(eval(m, "(cdr 42)").is_err());
+
+        // 6-required-arg procedure exercises argn prologue inline extraction
+        let out = eval(
+            m,
+            "((lambda (a b c d e f) (+ (* a 100000) (* b 10000) (* c 1000) (* d 100) (* e 10) f)) 1 2 3 4 5 6)",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        m.enter(|scope| assert_eq!(i64::try_from(out.read(scope)).unwrap(), 123456));
+        assert!(eval(m, "((lambda (a b c d e f) f) 1 2 3 4 5)").is_err());
+        assert!(eval(m, "((lambda (a b c d e f) f) 1 2 3 4 5 6 7)").is_err());
     }
 }
