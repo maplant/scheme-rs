@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use crate::{
+use super::{
     Heap, Mutator, ObjectModel, collect_garbage,
     collection::{GcHeader, collector_running, on_collector_thread},
 };

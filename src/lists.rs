@@ -4,7 +4,7 @@ use std::{marker::PhantomData, mem::ManuallyDrop, num::NonZeroUsize, ptr::NonNul
 
 use hashbrown::HashSet;
 use parking_lot::RwLock;
-use scheme_rs_gc::HeapObject;
+use scheme_rs_gc::legacy::HeapObject;
 
 use crate::{
     exceptions::Exception,

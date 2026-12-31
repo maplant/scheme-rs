@@ -1,35 +1,50 @@
-//! Immix line/block heap: the first step toward an LXR collector for scheme-rs.
+//! Immix/LXR garbage-collected heap for scheme-rs.
 
-mod collection;
-mod global;
-mod heap;
-mod large;
+pub mod legacy;
+
+mod arena;
+mod array;
+mod barrier_log;
+mod collector;
+#[cfg(doctest)]
+mod compile_fail;
+mod cursor;
+mod heap_object;
+mod lxr_collector;
 mod mutator;
-mod reclaimer;
-mod region;
-
-use core::alloc::Layout;
+mod page;
+mod roots;
+mod safepoint;
+mod slot;
+mod trace;
 
 pub use allocator_api2::alloc::{AllocError, Allocator, Global};
-pub use collection::{
-    HEADER_SIZE, HeapObject, VTable, collect_garbage, init_gc, shutdown_gc, unroot,
+pub use heap_object::{HEADER_SIZE, Header, HeapObject, VTable};
+pub use lxr_collector::LxrCollector;
+pub use trace::{GcOrTrace, Trace};
+
+pub use slot::{HeapSlot, SlotValue, log_traced, needs_barrier};
+
+#[cfg(feature = "barrier_count")]
+pub use slot::barrier_count;
+
+pub use arena::{Arena, ArenaStats, ObjectHeader, Sweeper};
+pub use cursor::Cursor;
+pub use mutator::{Brand, GcScope, Mutator, current_scope};
+pub use page::{
+    ALLOC_GRANULE, LINE_SIZE, LOS_MAX_SIZE, MAX_ALIGN, PAGE_SIZE, USABLE_LINES_PER_PAGE,
 };
-pub use global::{HeapAlreadyCreated, budget, set_heap_size};
-pub use heap::{Heap, HeapStats};
-pub use mutator::Mutator;
-pub use reclaimer::Reclaimer;
-pub use region::{BLOCK_SIZE, LINE_SIZE, LOS_MAX_SIZE, MAX_ALIGN, MIN_SIZE};
+#[doc(hidden)]
+pub use safepoint::assert_can_wait;
+pub use safepoint::{Stopped, should_park, stop_the_world};
 
-/// Tells the heap how to read an object it allocated.
-///
-/// # Safety
-///
-/// Every object allocated in a `Heap<Self, _>` starts with an initialized
-/// `Header` until it is freed, and `layout` returns the exact layout the
-/// object was allocated with.
-pub unsafe trait ObjectModel {
-    /// The type every object starts with.
-    type Header;
+pub use roots::{Root, RootTable, RootedStatic, Roots};
 
-    fn layout(header: &Self::Header) -> Layout;
-}
+pub use collector::{
+    Collector, CollectorAlreadyRunning, CollectorHandle, DefaultCollector, collect_cycles_in,
+    collect_garbage_in, on_collector_thread, start_collector,
+};
+
+pub use safepoint::safepoint_flag;
+
+pub use array::HeapArray;

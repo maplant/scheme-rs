@@ -17,7 +17,7 @@ use std::{
 use parking_lot::{Condvar, Mutex};
 use rustc_hash::FxHashSet as HashSet;
 
-use crate::{
+use super::{
     Reclaimer,
     global::{HeaderModel, alloc, heap},
     region::MAX_ALIGN,
