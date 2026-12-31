@@ -4,7 +4,7 @@ use crate::{
     gc::{Gc, HeapObject, Trace},
     records::{Embeddable, Embedded},
     registry::define,
-    value::Value,
+    value::{UnpackedValue, Value},
 };
 use std::ptr;
 
@@ -63,10 +63,15 @@ pub fn atomic_box_compare_and_swap(
     expected: Value,
     desired: Value,
 ) -> Value {
+    // Two objects can hold the same number.
     let expected_bits = Value::as_raw(&expected);
     let desired_gc = Gc::new(desired);
     let prev = ab.inner.rcu(|current| {
-        if Value::as_raw(current) == expected_bits {
+        let matches = match (&*current.unpacked_ref(), &*expected.unpacked_ref()) {
+            (UnpackedValue::Number(cur), UnpackedValue::Number(expected)) => cur.eq(expected),
+            _ => Value::as_raw(current) == expected_bits,
+        };
+        if matches {
             desired_gc.clone()
         } else {
             current.clone()

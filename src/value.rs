@@ -510,6 +510,15 @@ impl Value {
 
     /// Performs a hash suitable for use with equal? as an equivalance function
     pub fn equal_hash<H: Hasher>(&self, recursive: &mut IndexSet<Value>, state: &mut H) {
+        self.equal_hash_inner(recursive, &mut crate::DynHasher(state));
+    }
+
+    #[stacksafe::stacksafe]
+    pub(crate) fn equal_hash_inner(
+        &self,
+        recursive: &mut IndexSet<Value>,
+        state: &mut crate::DynHasher<'_>,
+    ) {
         let unpacked = self.unpacked_ref();
         std::mem::discriminant(&*unpacked).hash(state);
 
@@ -531,13 +540,13 @@ impl Value {
             UnpackedValue::Procedure(c) => Gc::as_ptr(&c.0).hash(state),
             UnpackedValue::Record(r) => {
                 recursive.insert(self.clone());
-                r.equal_hash(recursive, state);
+                r.equal_hash_inner(recursive, state);
             }
             UnpackedValue::Pair(p) => {
                 recursive.insert(self.clone());
                 let (car, cdr) = p.clone().into();
-                car.equal_hash(recursive, state);
-                cdr.equal_hash(recursive, state);
+                car.equal_hash_inner(recursive, state);
+                cdr.equal_hash_inner(recursive, state);
             }
             UnpackedValue::Cell(c) => c.get().eqv_hash(state),
         }
@@ -930,6 +939,7 @@ fn interleave(ht: &mut HashMap<Value, Value>, obj1: &Value, obj2: &Value, k: i64
     e(ht, obj1, obj2, k).is_some()
 }
 
+#[stacksafe::stacksafe]
 fn e(ht: &mut HashMap<Value, Value>, obj1: &Value, obj2: &Value, k: i64) -> Option<i64> {
     match k {
         KB => fast(ht, obj1, obj2, rand::random_range(0..(K0 * 2))),

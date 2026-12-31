@@ -16,7 +16,7 @@ pub use scheme_rs_gc::{HeapAlreadyCreated, HeapObject, init_gc, set_heap_size};
 pub use scheme_rs_macros::Trace;
 
 use std::{
-    any::{Any, TypeId},
+    any::Any,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::Hash,
     mem::ManuallyDrop,
@@ -257,26 +257,22 @@ fn dec_rc<T: ?Sized>(ptr: NonNull<T>) {
     }
 }
 
-fn vtable<T: GcOrTrace>() -> VTable {
-    VTable {
-        visit_children: |this, visitor| unsafe {
-            T::visit_or_recurse(&*(this as *const T), visitor);
-        },
-        finalize: |this| unsafe {
-            T::finalize_or_skip(&mut *(this as *mut T));
-        },
+const fn vtable<T: GcOrTrace>() -> &'static VTable {
+    const {
+        &VTable {
+            visit_children: |this, visitor| unsafe {
+                T::visit_or_recurse(&*(this as *const T), visitor);
+            },
+            finalize: |this| unsafe {
+                T::finalize_or_skip(&mut *(this as *mut T));
+            },
+        }
     }
 }
 
 #[allow(private_bounds)]
 pub(crate) unsafe fn unroot<T: GcOrTrace>(gc: &Gc<T>) {
-    unsafe {
-        scheme_rs_gc::unroot(
-            HeapObject::from_data(gc.ptr),
-            TypeId::of::<T>(),
-            vtable::<T>,
-        )
-    }
+    unsafe { scheme_rs_gc::unroot(HeapObject::from_data(gc.ptr), vtable::<T>()) }
 }
 
 /// A type that can be traced for garbage collection. Types that implement this
@@ -961,6 +957,23 @@ where
     unsafe fn finalize(&mut self) {
         unsafe {
             self.get_mut().finalize_or_skip();
+        }
+    }
+}
+
+unsafe impl<T> Trace for std::sync::OnceLock<T>
+where
+    T: GcOrTrace,
+{
+    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
+        if let Some(val) = self.get() {
+            unsafe { val.visit_or_recurse(visitor) };
+        }
+    }
+
+    unsafe fn finalize(&mut self) {
+        if let Some(val) = self.get_mut() {
+            unsafe { val.finalize_or_skip() };
         }
     }
 }

@@ -73,13 +73,12 @@ impl<'a> Formatter<'a> {
                     self.fmt_value(&car)?;
                     stack.push(cdr);
                 }
-                x => {
-                    let val = x.clone().into_value();
+                _ => {
                     write!(self.f, " ")?;
                     if stack.is_empty() {
                         write!(self.f, ". ")?;
                     }
-                    self.fmt_value(&val)?;
+                    self.fmt_value(&head)?;
                 }
             }
         }
