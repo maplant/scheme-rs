@@ -853,8 +853,12 @@ impl<'gc> Procedure<'gc> {
         use crate::{
             lists::{append_builtin, car, cdr, cons, list},
             num::{add, div, equal, greater, greater_equal, lesser, lesser_equal, mul, sub},
-            proc::{BridgePtr, FuncPtr::Bridge},
-            value::{not, null_pred, pair_pred},
+            proc::{
+                BridgePtr,
+                FuncPtr::{Bridge, Known},
+                KnownFnPtr2, KnownFunc,
+            },
+            value::{eq, not, null_pred, pair_pred},
         };
         use std::ptr::fn_addr_eq;
 
@@ -878,19 +882,16 @@ impl<'gc> Procedure<'gc> {
             (pair_pred, PrimOp::IsPair),
         ];
 
-        let Bridge(ptr) = self.0.func else {
-            return None;
-        };
-
-        for (builtin, primop) in PRIMOP_TAB.iter().copied() {
-            // These function pointer comparisons are guaranteed to be meaningful since
-            // they are returned from a store.
-            if fn_addr_eq(ptr, builtin) {
-                return Some(primop);
+        match self.0.func {
+            Bridge(ptr) => PRIMOP_TAB
+                .iter()
+                .copied()
+                .find_map(|(builtin, primop)| fn_addr_eq(ptr, builtin).then_some(primop)),
+            Known(KnownFunc::Known2x1(ptr)) if fn_addr_eq(ptr, eq as KnownFnPtr2) => {
+                Some(PrimOp::Eq)
             }
+            _ => None,
         }
-
-        None
     }
 
     pub(crate) fn to_known(&self) -> Option<KnownFunc> {

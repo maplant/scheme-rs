@@ -100,6 +100,7 @@ pub(crate) struct RuntimeFunctions {
     make_user: FuncId,
     raise_wrong_num_args: FuncId,
     tail_callable: FuncId,
+    eq_slow: FuncId,
     pop_env: FuncId,
     push_env: FuncId,
     call_continuation: FuncId,
@@ -589,6 +590,19 @@ impl CompilationUnit<'_, '_> {
                     deferred_local_conts,
                 );
             }
+            Inst::PrimOp(PrimOp::Eq, args, cexpr) => {
+                let [lhs, rhs] = args.as_slice() else {
+                    unreachable!()
+                };
+                self.eq_primop_codegen(
+                    lhs,
+                    rhs,
+                    cps.dest,
+                    *cexpr,
+                    deferred_procs,
+                    deferred_local_conts,
+                );
+            }
             Inst::PrimOp(primop, vals, cexpr) => {
                 self.value_primop_codegen(
                     primop,
@@ -758,6 +772,73 @@ impl CompilationUnit<'_, '_> {
         let true_val = self.builder.ins().iconst(types::I64, TRUE_VALUE as i64);
         let false_val = self.builder.ins().iconst(types::I64, FALSE_VALUE as i64);
         let result = self.builder.ins().select(cond, true_val, false_val);
+        self.live.bind(dest, IrValue::Ref(result));
+        self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
+    }
+
+    fn is_eq_special_ir(&mut self, val: Value) -> Value {
+        let tag = self.builder.ins().band_imm_s(val, TAG as i64);
+        let low_bit = self.builder.ins().band_imm_s(tag, 1);
+        let is_even = self.builder.ins().icmp_imm_s(IntCC::Equal, low_bit, 0);
+        let is_high_tag = self.builder.ins().icmp_imm_s(
+            IntCC::UnsignedGreaterThanOrEqual,
+            tag,
+            Tag::Record as i64,
+        );
+
+        self.builder.ins().band(is_even, is_high_tag)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eq_primop_codegen(
+        &mut self,
+        lhs: &CpsValue,
+        rhs: &CpsValue,
+        dest: Local,
+        cexpr: Cps,
+        deferred_procs: &mut Vec<ProcedureBundle>,
+        deferred_local_conts: &mut Vec<ProcedureBundle>,
+    ) {
+        let lhs = self.value_codegen(lhs);
+        let rhs = self.value_codegen(rhs);
+        let lhs_spec = self.is_eq_special_ir(lhs);
+        let rhs_spec = self.is_eq_special_ir(rhs);
+        let any_spec = self.builder.ins().bor(lhs_spec, rhs_spec);
+
+        let fast_block = self.builder.create_block();
+        let slow_block = self.builder.create_block();
+        let merge_block = self.builder.create_block();
+        self.builder.set_cold_block(slow_block);
+        self.builder.append_block_param(merge_block, types::I64);
+
+        self.builder
+            .ins()
+            .brif(any_spec, slow_block, &[], fast_block, &[]);
+
+        self.builder.switch_to_block(fast_block);
+        self.builder.seal_block(fast_block);
+        let is_eq = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
+        let true_val = self.builder.ins().iconst(types::I64, TRUE_VALUE as i64);
+        let false_val = self.builder.ins().iconst(types::I64, FALSE_VALUE as i64);
+        let fast_val = self.builder.ins().select(is_eq, true_val, false_val);
+        self.builder
+            .ins()
+            .jump(merge_block, &[BlockArg::Value(fast_val)]);
+
+        self.builder.switch_to_block(slow_block);
+        self.builder.seal_block(slow_block);
+        let eq_slow = self
+            .module
+            .declare_func_in_func(self.runtime_funcs.eq_slow, self.builder.func);
+        let call = self.builder.ins().call(eq_slow, &[lhs, rhs]);
+        let slow_val = self.builder.inst_results(call)[0];
+        self.builder
+            .ins()
+            .jump(merge_block, &[BlockArg::Value(slow_val)]);
+
+        self.builder.switch_to_block(merge_block);
+        self.builder.seal_block(merge_block);
+        let result = self.builder.block_params(merge_block)[0];
         self.live.bind(dest, IrValue::Ref(result));
         self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
     }

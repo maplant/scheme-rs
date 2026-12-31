@@ -593,6 +593,14 @@ unsafe extern "C" fn apply(
     }
 }
 
+/// Slow path for `eq?` when either operand is a Record, Cell, or ReturnAddress.
+#[runtime_fn]
+unsafe extern "C" fn eq_slow(lhs: *const (), rhs: *const ()) -> *const () {
+    let lhs = unsafe { Value::from_raw(lhs) };
+    let rhs = unsafe { Value::from_raw(rhs) };
+    Value::into_raw(Value::immediate_from(lhs.eq(&rhs)))
+}
+
 /// Return a pointer to a cranelift ABI function that can be tail-called, or a
 /// null ptr if it cannot.
 #[runtime_fn]

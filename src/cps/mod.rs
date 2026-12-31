@@ -128,6 +128,7 @@ pub enum PrimOp {
 
     // Boolean operators:
     Not,
+    Eq,
 
     // Frame operators.
     #[cfg(feature = "continuation-marks")]
@@ -171,6 +172,7 @@ impl PrimOp {
             Self::Lesser => PrimOpInfo::new(1, true, true, false),
             Self::LesserEqual => PrimOpInfo::new(1, true, true, false),
             Self::Not => PrimOpInfo::new(1, false, false, false),
+            Self::Eq => PrimOpInfo::new(2, false, false, false),
             #[cfg(feature = "continuation-marks")]
             Self::GetFrame => PrimOpInfo::new(1, false, false, true),
             #[cfg(feature = "continuation-marks")]

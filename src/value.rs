@@ -2494,4 +2494,48 @@ mod fast_path_tests {
             assert!(Value::null().try_to::<SchemeString>().is_err());
         });
     }
+
+    #[test]
+    fn jit_eq_primop_edge_cases() {
+        let m = &mut Runtime::handle().mutator();
+        let env = TopLevelEnvironment::new_repl();
+        env.import(m, "(rnrs)").unwrap();
+
+        let eval = |m: &mut Mutator, code: &str| env.eval(m, false, code);
+        let check_true = |m: &mut Mutator, code: &str| {
+            let v = eval(m, code).unwrap().pop().unwrap();
+            m.enter(|scope| assert!(v.read(scope).is_true(), "expected #t for {code}"));
+        };
+        let check_false = |m: &mut Mutator, code: &str| {
+            let v = eval(m, code).unwrap().pop().unwrap();
+            m.enter(|scope| assert!(!v.read(scope).is_true(), "expected #f for {code}"));
+        };
+
+        check_true(m, "(eq? 'foo 'foo)");
+        check_false(m, "(eq? 'foo 'bar)");
+        check_true(m, "(eq? 42 42)");
+        check_false(m, "(eq? 42 43)");
+        check_true(m, "(eq? 0.0 0.0)");
+        check_false(m, "(eq? 0.0 -0.0)");
+        check_true(m, "(eq? '() '())");
+        check_true(m, "(eq? #t #t)");
+        check_false(m, "(eq? #t #f)");
+        check_true(m, "(eq? #\\a #\\a)");
+        check_false(m, "(eq? #\\a #\\b)");
+        check_true(m, "(let ((p (cons 1 2))) (eq? p p))");
+        check_false(m, "(eq? (cons 1 2) (cons 1 2))");
+        check_true(m, "(let ((f (lambda (x) x))) (eq? f f))");
+        check_false(m, "(eq? (lambda (x) x) (lambda (x) x))");
+        check_true(
+            m,
+            "(begin (define-record-type box (fields x)) (let ((r (make-box 1))) (eq? r r)))",
+        );
+        check_false(m, "(eq? (make-box 1) (make-box 1))");
+        check_true(m, "(let ((s (string #\\a #\\b))) (eq? s s))");
+        check_false(m, "(eq? (string #\\a #\\b) (string #\\a #\\b))");
+        check_true(m, "(let ((x 'a)) (set! x 'b) (eq? x 'b))");
+        check_false(m, "(let ((x 'a)) (set! x 'b) (eq? x 'a))");
+        assert!(eval(m, "(eq? 1)").is_err());
+        assert!(eval(m, "(eq? 1 2 3)").is_err());
+    }
 }
