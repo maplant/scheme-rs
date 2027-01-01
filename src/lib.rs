@@ -2,6 +2,10 @@
 
 extern crate self as scheme_rs;
 
+#[cfg(all(doctest, not(feature = "async")))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 pub(crate) mod ast;
 pub mod atomic;
 pub(crate) mod character;

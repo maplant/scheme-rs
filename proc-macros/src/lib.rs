@@ -2,13 +2,13 @@ use std::mem;
 
 use heck::ToKebabCase;
 use proc_macro::{self, TokenStream};
-use proc_macro2::{Literal, Span};
+use proc_macro2::{Group, Literal, Span, TokenTree};
 use quote::{format_ident, quote};
 use syn::{
-    Attribute, Data, DataEnum, DataStruct, DeriveInput, Error, Expr, ExprClosure, Fields, FnArg,
-    GenericParam, Generics, Ident, ItemFn, Lit, LitBool, LitStr, Member, Meta, Pat, PatIdent,
-    PatType, Result, ReturnType, Token, Type, TypePath, TypeReference, Visibility, braced,
-    bracketed, parenthesized,
+    Attribute, Data, DataEnum, DataStruct, DeriveInput, Error, Expr, ExprClosure, Field, Fields,
+    FnArg, GenericParam, Generics, Ident, ItemFn, Lifetime, Lit, LitBool, LitStr, Member, Meta,
+    Pat, PatIdent, PatType, Result, ReturnType, Token, Type, TypePath, TypeReference, Visibility,
+    braced, bracketed, parenthesized,
     parse::{Parse, ParseStream},
     parse_macro_input, parse_quote,
     punctuated::Punctuated,
@@ -19,11 +19,43 @@ use syn::{
 /// Rust.
 ///
 /// Rust functions registered with `define` must have the following syntax:
-/// `async? fn(#[rest_arg]? arg: T, ...) -> R`
+/// `async? fn(#[rest_args]? arg: T, ...) -> R`
 ///
-/// The types of the arguments can be any `T` for which `T: TryFrom<Value>`, or
-/// they can be a `Value`. Scheme-rs will throw an excpetion if the value to the
-/// function fails this conversion.
+/// # The two forms
+///
+/// In _scope form_ the whole body is one scope of the garbage collector. The type of
+/// an argument is `Value` or any `T: TryFrom<Value>`. A parameter `&GcScope` gives
+/// the scope, which is necessary to make values. The function cannot run Scheme code,
+/// but it can return an `Application`, which runs after it. With a parameter
+/// `&mut Execution` it can also push a continuation.
+///
+/// A function with a parameter `&mut Mutator` is in _mutator form_. It can run Scheme
+/// code with `m.call`, or wait, and it uses `m.enter` to read and make values. The
+/// type of an argument or a result is `RootedValue`, a typed root such as
+/// `RootedProcedure`, or a plain Rust type. A type with a lifetime is an error. A
+/// result `Vec<RootedValue>` gives each rooted value as a value. In Rust, the function
+/// that the macro makes is `unsafe`, because it leaves the scope of its caller.
+///
+/// The parameters `&GcScope`, `&mut Execution` and `&mut Mutator` are not arguments
+/// of the Scheme procedure.
+///
+/// ```rust,ignore
+/// #[define(name = "inc", lib = "(example)")]
+/// fn inc<'gc>(scope: &GcScope<'gc>, x: Value<'gc>) -> Result<Value<'gc>, Exception> {
+///     Ok(Value::new(scope, i64::try_from(x)? + 1))
+/// }
+///
+/// #[define(name = "call-twice", lib = "(example)")]
+/// fn call_twice(m: &mut Mutator, f: RootedProcedure) -> Result<Vec<RootedValue>, Exception> {
+///     m.call(&f, &[])?;
+///     m.call(&f, &[])
+/// }
+/// ```
+///
+/// # Arguments and results
+///
+/// Scheme-rs will throw an exception if a value that is passed to the function does
+/// not convert to the type of its argument.
 ///
 /// A parameter of type `Option<T>` is optional and receives `None` when the
 /// caller omits it. Optional arguments must come at the end of the argument
@@ -32,7 +64,7 @@ use syn::{
 /// A parameter marked `#[rest_args]` receives any remaining arguments as a
 /// scheme list. Only one argument may be marked this way.
 ///
-/// The return type `R` may be any type convertible into a [`Value`], a tuple
+/// The return type `R` may be any type convertible into a `Value`, a tuple
 /// of such types to return multiple values, or a `Result` of either.
 ///
 /// Bridge functions can be async if the `async` feature flag is enabled.
@@ -57,12 +89,17 @@ use syn::{
 ///
 /// # Known functions
 ///
-/// If there is no `rest_args` (variadic) parameter and the function takes three
-/// or fewer arguments, the function may choose to return a single value or `()`
-/// instead of a `Vec` and become "known". Known functions are faster than
-/// regular bridge functions and have the added benefit of not having to return
-/// a `Vec<Value>` but any type that can be converted into one (although `()` is
-/// treated as no return value rather than the empty list in this context).
+/// Compiled code calls a _known_ function directly, which is faster. A function in
+/// scope form is known if it has one to three arguments and gives one value or `()`,
+/// or a `Result` of these. (`()` is no value, not the empty list.)
+///
+/// A function is not known if it is `async`, if it has a `&mut Mutator`, a
+/// `&mut Execution`, or an argument that is optional, `#[rest_args]` or `#[env]`, or
+/// if it returns a tuple or an `Application`.
+///
+/// A known function that must run Scheme code or wait in some cases only can return
+/// `Result<Known<T>, Exception>`: `Known::Done` has the value, and `Known::Slow` an
+/// `Application` that gives it.
 ///
 /// ```rust,ignore
 /// #[define(name = "length", lib = "(list-length (1))")]
@@ -140,14 +177,32 @@ fn bridge_inner(
     let mut arg_names = Vec::new();
     let mut bindings = Vec::new();
     let mut args = Vec::new();
-    let mut has_cont_barrier = false;
+    let mut has_execution = false;
     let mut env_var_idx = 0usize;
     let mut is_variadic = false;
     let mut num_args = 0usize;
     let mut num_required = 0usize;
     let mut num_optional = 0usize;
 
-    if is_keyword && bridge.sig.inputs.len() != 1 {
+    let in_mutator_form = check_form(&bridge)?;
+    let is_async = bridge.sig.asyncness.is_some();
+    let use_unscoped = in_mutator_form || is_async;
+    let convert_arg = |expr| convert_arg(expr, use_unscoped, is_async);
+    let wrap_return = |expr| {
+        if is_async {
+            quote!(::scheme_rs::proc::AsyncStep::Sync(#expr))
+        } else {
+            expr
+        }
+    };
+
+    let num_inputs = bridge
+        .sig
+        .inputs
+        .iter()
+        .filter(|arg| !matches!(arg, FnArg::Typed(arg) if is_scope(&arg.ty) || is_mutator(&arg.ty)))
+        .count();
+    if is_keyword && num_inputs != 1 {
         return Err(Error::new(
             bridge.sig.inputs.span(),
             "define_syntax transformers must take one argument",
@@ -181,22 +236,42 @@ fn bridge_inner(
         });
 
         if is_env_var {
+            if is_optional {
+                return Err(Error::new(
+                    arg.span(),
+                    "env and #[rest_args] arguments cannot have type Option<T>",
+                ));
+            }
             let env_idx = env_var_idx;
             env_var_idx += 1;
-            args.push(convert_arg(quote!((&env[#env_idx]))));
+            args.push(convert_arg(if use_unscoped {
+                quote!(env[#env_idx])
+            } else {
+                quote!((&env[#env_idx]))
+            }));
             continue;
         }
 
-        if is_cont_barrier(arg) {
-            if has_cont_barrier {
+        if is_mutator(&arg.ty) {
+            args.push(quote!(()));
+            continue;
+        }
+
+        if is_execution(&arg.ty) {
+            if has_execution {
                 return Err(Error::new(
                     arg.span(),
-                    "cannot have multiple continuation barrier arguments",
+                    "cannot have multiple Execution arguments",
                 ));
             }
 
-            has_cont_barrier = true;
-            args.push(convert_arg(quote!((&mut *barrier))));
+            has_execution = true;
+            args.push(quote!(&mut *exec));
+            continue;
+        }
+
+        if is_scope(&arg.ty) {
+            args.push(quote!(scope));
             continue;
         }
 
@@ -207,7 +282,7 @@ fn bridge_inner(
             ));
         }
 
-        if is_optional && (is_env_var || is_rest_args) {
+        if is_optional && is_rest_args {
             return Err(Error::new(
                 arg.span(),
                 "env and #[rest_args] arguments cannot have type Option<T>",
@@ -237,7 +312,7 @@ fn bridge_inner(
                 quote! {
                     if !#slot.is_undefined() {
                         rest_args = ::scheme_rs::value::Value::from(
-                            ::scheme_rs::lists::Pair::immutable(#slot, rest_args),
+                            ::scheme_rs::lists::Pair::immutable(scope, #slot, rest_args),
                         );
                     }
                 }
@@ -281,16 +356,18 @@ fn bridge_inner(
 
         num_required += 1;
 
+        let err_ret = wrap_return(quote! {
+            ::scheme_rs::exceptions::raise(
+                ::scheme_rs::exceptions::Exception::wrong_num_of_args(
+                    NUM_REQUIRED, #idx,
+                ),
+                exec,
+            )
+        });
         if idx < MAX_DIRECT_ARGS {
             bindings.push(quote! {
                 if #slot.is_undefined() {
-                    return ::scheme_rs::exceptions::raise(
-                        ::scheme_rs::exceptions::Exception::wrong_num_of_args(
-                            NUM_REQUIRED, #idx,
-                        )
-                        .into(),
-                        barrier,
-                    );
+                    return #err_ret;
                 }
             });
         } else {
@@ -299,13 +376,7 @@ fn bridge_inner(
                     if let Some(pair) = rest.cast::<::scheme_rs::lists::Pair>() {
                         pair.into()
                     } else {
-                        return ::scheme_rs::exceptions::raise(
-                            ::scheme_rs::exceptions::Exception::wrong_num_of_args(
-                                NUM_REQUIRED, #idx,
-                            )
-                            .into(),
-                            barrier,
-                        );
+                        return #err_ret;
                     };
             });
         }
@@ -332,53 +403,17 @@ fn bridge_inner(
         ));
     }
 
-    if bridge.sig.asyncness.is_none()
-        && !is_variadic
-        && num_optional == 0
-        && (1..=3).contains(&num_args)
-        // TODO: we will eventually allow known functions to take the cont
-        // barrier
-        && !has_cont_barrier
-        && env_var_idx == 0
-        && let Some(known_ret_type) = is_return_type_known(&bridge.sig.output)
-    {
-        return Ok(codegen_known_bridge(
-            &bridge,
-            known_ret_type,
-            &name.map_or(default_name, |name| name.value()),
-            &lib.unwrap().value(),
-            visibility,
-            wrapper_name,
-            bridge
-                .sig
-                .inputs
-                .iter()
-                .enumerate()
-                .map(|(i, arg)| {
-                    if let FnArg::Typed(PatType { pat, .. }) = arg
-                        && let Pat::Ident(PatIdent { ident, .. }) = pat.as_ref()
-                    {
-                        ident.clone()
-                    } else {
-                        format_ident!("arg{i}")
-                    }
-                })
-                .collect(),
-            arg_names,
-            is_keyword,
-            docs,
-        ));
-    }
-
     if !is_variadic {
         let no_extra = if num_args >= MAX_DIRECT_ARGS {
             let err = too_many_args_error(
                 num_optional > 0,
                 quote!(NUM_ARGS + ::scheme_rs::lists::iter(&rest).count()),
             );
+            let err_ret = wrap_return(quote!(::scheme_rs::exceptions::raise(#err, exec)));
+
             quote! {
                 if !rest.is_null() {
-                    return ::scheme_rs::exceptions::raise(#err.into(), barrier);
+                    return #err_ret;
                 }
             }
         } else {
@@ -391,9 +426,11 @@ fn bridge_inner(
                 num_optional > 0,
                 quote!(NUM_ARGS #( + #defined )* + ::scheme_rs::lists::iter(&rest).count()),
             );
+            let err_ret = wrap_return(quote!(::scheme_rs::exceptions::raise(#err, exec)));
+
             quote! {
                 if !#next.is_undefined() {
-                    return ::scheme_rs::exceptions::raise(#err.into(), barrier);
+                    return #err_ret;
                 }
             }
         };
@@ -402,94 +439,189 @@ fn bridge_inner(
 
     let reg_variadic = is_variadic || num_optional > 0;
 
-    let func = if bridge.sig.asyncness.is_some() {
-        quote! {
-            #[allow(unreachable_code)]
-            #visibility fn #wrapper_name<'a>(
-                proc: ::scheme_rs::proc::Procedure,
-                arg1: ::scheme_rs::value::Value,
-                arg2: ::scheme_rs::value::Value,
-                arg3: ::scheme_rs::value::Value,
-                arg4: ::scheme_rs::value::Value,
-                rest: ::scheme_rs::value::Value,
-                barrier: &'a mut ::scheme_rs::proc::ContBarrier,
-            ) -> futures::future::BoxFuture<'a, ::scheme_rs::proc::Application> {
-                use ::scheme_rs::proc::IntoApplication;
+    if bridge.sig.asyncness.is_none()
+        && !is_variadic
+        && num_optional == 0
+        && (1..=3).contains(&num_args)
+        // TODO: we will eventually allow known functions to take the execution
+        && !has_execution
+        // The JIT code that calls a known function has values in its frame.
+        && !in_mutator_form
+        && env_var_idx == 0
+        && let Some(ret_type) = is_return_type_known(&bridge.sig.output)
+    {
+        let known_args = bridge
+            .sig
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| {
+                let FnArg::Typed(PatType { pat, ty, .. }) = arg else {
+                    unreachable!("methods are rejected above");
+                };
+                if is_scope(ty) {
+                    None
+                } else if let Pat::Ident(PatIdent { ident, .. }) = pat.as_ref() {
+                    Some(ident.clone())
+                } else {
+                    Some(format_ident!("arg{i}"))
+                }
+            })
+            .collect();
+        let registration = BridgeRegistration {
+            name: name.unwrap_or_else(|| LitStr::new(&default_name, Span::call_site())),
+            lib: lib.unwrap(),
+            is_keyword,
+            arg_names: &arg_names,
+            variadic: false,
+            docs: &docs,
+        };
 
-                #bridge
+        return Ok(codegen_known_bridge(KnownBridge {
+            bridge: &bridge,
+            ret_type,
+            visibility,
+            wrapper_name,
+            known_args,
+            sync_bindings: &bindings,
+            sync_args: &args,
+            registration,
+            num_args,
+        }));
+    }
 
-                Box::pin(
-                    async move {
-                        #[allow(unused)]
-                        const NUM_ARGS: usize = #num_args;
-                        #[allow(unused)]
-                        const NUM_REQUIRED: usize = #num_required;
-                        #[allow(unused)]
-                        let env: &[::scheme_rs::value::Value] = proc.env();
-                        #(#bindings)*
+    let call_inner = if in_mutator_form && !is_async {
+        let slots: Vec<_> = bridge
+            .sig
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| match arg {
+                FnArg::Typed(arg) if is_mutator(&arg.ty) => format_ident!("mutator"),
+                _ => format_ident!("inner{i}"),
+            })
+            .collect();
 
-                        __inner__(#(#args,)*).await.into_application(barrier)
-                    }
-                )
+        quote! {{
+            #(let #slots = #args;)*
+            unsafe { scope.outside(&*exec, |mutator| __inner__(#(#slots,)*)) }
+        }}
+    } else {
+        quote!(__inner__(#(#args,)*))
+    };
+
+    let unsafety = if in_mutator_form && !is_async {
+        quote!(unsafe)
+    } else {
+        quote!()
+    };
+
+    let func = if is_async {
+        let mut_param = if in_mutator_form {
+            format_ident!("mutator")
+        } else {
+            format_ident!("_mutator")
+        };
+        let mut slot_defs = Vec::new();
+        let mut call_slots = Vec::new();
+        for (i, (arg, expr)) in bridge.sig.inputs.iter().zip(args.iter()).enumerate() {
+            if let FnArg::Typed(arg) = arg
+                && is_mutator(&arg.ty)
+            {
+                call_slots.push(quote!(mutator));
+            } else {
+                let ident = format_ident!("inner{i}");
+                slot_defs.push(quote!(let #ident = #expr;));
+                call_slots.push(quote!(#ident));
             }
         }
-    } else {
+
         quote! {
             #[allow(unreachable_code)]
-            #visibility extern "C" fn #wrapper_name(
-                proc: ::scheme_rs::proc::Procedure,
-                arg1: ::scheme_rs::value::Value,
-                arg2: ::scheme_rs::value::Value,
-                arg3: ::scheme_rs::value::Value,
-                arg4: ::scheme_rs::value::Value,
-                rest: ::scheme_rs::value::Value,
-                barrier: &mut ::scheme_rs::proc::ContBarrier<'_>,
-            ) -> ::scheme_rs::proc::Application {
+            #visibility fn #wrapper_name<'gc>(
+                proc: ::scheme_rs::proc::Procedure<'gc>,
+                arg1: ::scheme_rs::value::Value<'gc>,
+                arg2: ::scheme_rs::value::Value<'gc>,
+                arg3: ::scheme_rs::value::Value<'gc>,
+                arg4: ::scheme_rs::value::Value<'gc>,
+                rest: ::scheme_rs::value::Value<'gc>,
+                exec: &mut ::scheme_rs::proc::Execution<'gc>,
+            ) -> ::scheme_rs::proc::AsyncStep<'gc> {
                 use ::scheme_rs::proc::IntoApplication;
 
                 #bridge
-
-                #[allow(unused)]
-                let env: &[::scheme_rs::value::Value] = proc.env();
 
                 #[allow(unused)]
                 const NUM_ARGS: usize = #num_args;
                 #[allow(unused)]
                 const NUM_REQUIRED: usize = #num_required;
                 #[allow(unused)]
+                let env: &[::scheme_rs::value::Value] = proc.env();
+                #[allow(unused)]
+                let scope = &exec.scope();
+                #(#bindings)*
+                #(#slot_defs)*
+
+                ::scheme_rs::proc::AsyncStep::Pending(Box::new(
+                    move |#mut_param: &mut ::scheme_rs::gc::Mutator| {
+                        Box::pin(async move {
+                            ::scheme_rs::proc::async_resume(__inner__(#(#call_slots,)*).await)
+                        })
+                    },
+                ))
+            }
+        }
+    } else {
+        quote! {
+            #[allow(unreachable_code)]
+            #visibility #unsafety extern "C" fn #wrapper_name<'gc>(
+                proc: ::scheme_rs::proc::Procedure<'gc>,
+                arg1: ::scheme_rs::value::Value<'gc>,
+                arg2: ::scheme_rs::value::Value<'gc>,
+                arg3: ::scheme_rs::value::Value<'gc>,
+                arg4: ::scheme_rs::value::Value<'gc>,
+                rest: ::scheme_rs::value::Value<'gc>,
+                exec: &mut ::scheme_rs::proc::Execution<'gc>,
+            ) -> ::scheme_rs::proc::Application<'gc> {
+                use ::scheme_rs::proc::IntoApplication;
+
+                #bridge
+
+                #[allow(unused)]
+                let env: &[::scheme_rs::value::Value] = proc.env();
+                #[allow(unused)]
+                let scope = &exec.scope();
+
+                #[allow(unused)]
+                const NUM_ARGS: usize = #num_args;
+                #[allow(unused)]
+                const NUM_REQUIRED: usize = #num_required;
                 #(#bindings)*
 
-                __inner__(#(#args,)*).into_application(barrier)
+                #call_inner.into_application(exec)
             }
         }
     };
 
     let registration = if let Some(lib) = lib {
-        let name = name.unwrap_or_else(|| LitStr::new(&default_name, Span::call_site()));
+        let reg = BridgeRegistration {
+            name: name.unwrap_or_else(|| LitStr::new(&default_name, Span::call_site())),
+            lib,
+            is_keyword,
+            arg_names: &arg_names,
+            variadic: reg_variadic,
+            docs: &docs,
+        };
         let bridge_ty = if bridge.sig.asyncness.is_some() {
             quote!(Async)
         } else {
             quote!(Sync)
         };
-        quote! {
-            ::scheme_rs::registry::inventory::submit! {
-                ::scheme_rs::registry::BridgeFn::new(
-                    #name,
-                    #lib,
-                    ::scheme_rs::registry::Bridge::#bridge_ty(#wrapper_name),
-                    #is_keyword,
-                    ::scheme_rs::registry::BridgeFnDebugInfo::new(
-                        ::std::file!(),
-                        ::std::line!(),
-                        ::std::column!(),
-                        0,
-                        &[ #( #arg_names, )* ],
-                        #reg_variadic,
-                        #docs,
-                    )
-                )
-            }
-        }
+
+        submit_bridge(
+            &reg,
+            quote!(::scheme_rs::registry::Bridge::#bridge_ty(#wrapper_name)),
+        )
     } else {
         quote!()
     };
@@ -500,12 +632,29 @@ fn bridge_inner(
     })
 }
 
-fn convert_arg(expr: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+fn convert_arg(
+    expr: proc_macro2::TokenStream,
+    use_unscoped: bool,
+    is_async: bool,
+) -> proc_macro2::TokenStream {
+    let converted = if use_unscoped {
+        quote!(::scheme_rs::gc::Unscoped::from_value(scope, #expr))
+    } else {
+        quote!(#expr.try_into())
+    };
+    let err_ret = if is_async {
+        quote!(::scheme_rs::proc::AsyncStep::Sync(
+            ::scheme_rs::exceptions::raise(err, exec)
+        ))
+    } else {
+        quote!(::scheme_rs::exceptions::raise(err, exec))
+    };
+
     quote! {
-        match #expr.try_into() {
+        match #converted {
             Ok(ok) => ok,
             Err(err) => {
-                return ::scheme_rs::exceptions::raise(err.into(), barrier);
+                return #err_ret;
             }
         }
     }
@@ -536,6 +685,8 @@ fn too_many_args_error(
 struct KnownReturnType {
     is_unit: bool,
     is_result: bool,
+    /// `Known<'gc, T>`.
+    can_be_slow: bool,
 }
 
 fn is_return_type_known(ret_type: &ReturnType) -> Option<KnownReturnType> {
@@ -544,6 +695,7 @@ fn is_return_type_known(ret_type: &ReturnType) -> Option<KnownReturnType> {
             return Some(KnownReturnType {
                 is_unit: true,
                 is_result: false,
+                can_be_slow: false,
             });
         }
         ReturnType::Type(_, ty) => ty.as_ref(),
@@ -560,9 +712,11 @@ fn is_return_type_known(ret_type: &ReturnType) -> Option<KnownReturnType> {
             && !is_multiple_return_values(ok_ty)
             && !is_application(ok_ty)
         {
+            let slow = known_type(ok_ty);
             Some(KnownReturnType {
-                is_unit: is_unit(ok_ty),
+                is_unit: is_unit(slow.unwrap_or(ok_ty)),
                 is_result: true,
+                can_be_slow: slow.is_some(),
             })
         } else {
             None
@@ -575,8 +729,24 @@ fn is_return_type_known(ret_type: &ReturnType) -> Option<KnownReturnType> {
         Some(KnownReturnType {
             is_unit: is_unit(ty),
             is_result: false,
+            can_be_slow: false,
         })
     }
+}
+
+/// The `T` of `Known<'gc, T>`.
+fn known_type(ty: &Type) -> Option<&Type> {
+    let Type::Path(TypePath { path, .. }) = ty else {
+        return None;
+    };
+    let last = path.segments.last().filter(|last| last.ident == "Known")?;
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    args.args.iter().find_map(|arg| match arg {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    })
 }
 
 fn is_multiple_return_values(ty: &Type) -> bool {
@@ -611,94 +781,127 @@ fn is_application(ty: &Type) -> bool {
     }
 }
 
-fn is_cont_barrier(PatType { ty, .. }: &PatType) -> bool {
+fn is_execution(ty: &Type) -> bool {
+    is_mut_reference_to(ty, "Execution")
+}
+
+fn is_mutator(ty: &Type) -> bool {
+    is_mut_reference_to(ty, "Mutator")
+}
+
+fn is_mut_reference_to(ty: &Type, name: &str) -> bool {
     if let Type::Reference(TypeReference {
         mutability: Some(_),
         elem,
         ..
-    }) = ty.as_ref()
+    }) = ty
         && let Type::Path(TypePath { path, .. }) = elem.as_ref()
     {
-        return path
-            .segments
-            .last()
-            .map(|s| s.ident == "ContBarrier")
-            .unwrap_or(false);
+        path.segments.last().is_some_and(|s| s.ident == name)
+    } else {
+        false
     }
-    false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn codegen_known_bridge(
-    bridge: &ItemFn,
-    ret_type: KnownReturnType,
-    name: &str,
-    lib: &str,
-    visibility: Visibility,
-    wrapper_name: Ident,
-    args: Vec<Ident>,
-    arg_names: Vec<String>,
-    is_keyword: bool,
-    docs: String,
-) -> proc_macro2::TokenStream {
-    let call_inner = quote!(
-        __inner__(
-            #(
-                match #args.try_into() {
-                    Ok(val) => val,
-                    Err(err) => {
-                        *error = err.into();
-                        return ::scheme_rs::value::Value::undefined();
-                    }
-                },
-            )*
-        )
-    );
-    let call_inner = if ret_type.is_result {
-        quote!(
-            let res = match #call_inner {
-                Ok(res) => res,
-                Err(err) => {
-                    *error = err.into();
-                    return ::scheme_rs::value::Value::undefined();
-                }
-            };
-        )
-    } else {
-        quote!(
-            let res = #call_inner;
-        )
-    };
-
-    let known_type = format_ident!("Known{}x{}", args.len(), !ret_type.is_unit as usize);
-
-    let return_value = if ret_type.is_unit {
-        quote!({
-            let () = res;
-            ::scheme_rs::value::Value::null()
+/// Whether the bridge has a `&mut Mutator`. Such a bridge, and an async one, runs
+/// while a pause can occur, so its types cannot belong to a scope.
+fn check_form(bridge: &ItemFn) -> Result<bool> {
+    let mut types: Vec<&Type> = bridge
+        .sig
+        .inputs
+        .iter()
+        .filter_map(|arg| match arg {
+            FnArg::Typed(arg) => Some(arg.ty.as_ref()),
+            FnArg::Receiver(_) => None,
         })
+        .collect();
+    let mutator = types.iter().position(|ty| is_mutator(ty));
+    let form = if mutator.is_some() {
+        "a bridge with a `&mut Mutator`"
+    } else if bridge.sig.asyncness.is_some() {
+        "an async bridge"
     } else {
-        quote!(res.into())
+        return Ok(false);
     };
+
+    if let Some(mutator) = mutator {
+        types.remove(mutator);
+    }
+    if let ReturnType::Type(_, ty) = &bridge.sig.output {
+        types.push(ty);
+    }
+
+    for ty in types {
+        if is_scope(ty) || is_execution(ty) || is_mutator(ty) || has_lifetime(quote!(#ty)) {
+            return Err(Error::new_spanned(
+                ty,
+                format!(
+                    "{form} runs outside of a scope: use a rooted value or a plain Rust type instead"
+                ),
+            ));
+        }
+    }
+
+    Ok(mutator.is_some())
+}
+
+/// Whether the type names a lifetime other than `'static`.
+fn has_lifetime(ty: proc_macro2::TokenStream) -> bool {
+    let mut after_quote = false;
+
+    ty.into_iter().any(|token| match token {
+        TokenTree::Ident(ident) => mem::take(&mut after_quote) && ident != "static",
+        TokenTree::Group(group) => has_lifetime(group.stream()),
+        TokenTree::Punct(punct) => {
+            after_quote = punct.as_char() == '\'';
+            false
+        }
+        TokenTree::Literal(_) => false,
+    })
+}
+
+fn is_scope(ty: &Type) -> bool {
+    if let Type::Reference(TypeReference {
+        mutability: None,
+        elem,
+        ..
+    }) = ty
+        && let Type::Path(TypePath { path, .. }) = elem.as_ref()
+    {
+        path.segments.last().is_some_and(|s| s.ident == "GcScope")
+    } else {
+        false
+    }
+}
+
+struct BridgeRegistration<'a> {
+    name: LitStr,
+    lib: LitStr,
+    is_keyword: bool,
+    arg_names: &'a [String],
+    variadic: bool,
+    docs: &'a str,
+}
+
+fn submit_bridge(
+    reg: &BridgeRegistration<'_>,
+    bridge: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let BridgeRegistration {
+        name,
+        lib,
+        is_keyword,
+        arg_names,
+        variadic,
+        docs,
+    } = reg;
 
     quote! {
-        #[allow(unreachable_code, clippy::needless_question_mark)]
-        #visibility extern "C" fn #wrapper_name(
-            #( #args: ::scheme_rs::value::Value, )*
-            error: &mut ::scheme_rs::value::Value
-        ) -> ::scheme_rs::value::Value {
-            #bridge
-            #call_inner
-            #return_value
-        }
-
         ::scheme_rs::registry::inventory::submit! {
             ::scheme_rs::registry::BridgeFn::new(
                 #name,
                 #lib,
-                ::scheme_rs::registry::Bridge::Known(::scheme_rs::proc::KnownFunc::#known_type(
-                    #wrapper_name
-                )),
+                #bridge,
                 #is_keyword,
                 ::scheme_rs::registry::BridgeFnDebugInfo::new(
                     ::std::file!(),
@@ -706,11 +909,182 @@ fn codegen_known_bridge(
                     ::std::column!(),
                     0,
                     &[ #( #arg_names, )* ],
-                    false,
+                    #variadic,
                     #docs,
                 )
             )
         }
+    }
+}
+
+struct KnownBridge<'a> {
+    bridge: &'a ItemFn,
+    ret_type: KnownReturnType,
+    visibility: Visibility,
+    wrapper_name: Ident,
+    /// `None` marks the `&GcScope` parameter.
+    known_args: Vec<Option<Ident>>,
+    sync_bindings: &'a [proc_macro2::TokenStream],
+    sync_args: &'a [proc_macro2::TokenStream],
+    registration: BridgeRegistration<'a>,
+    num_args: usize,
+}
+
+fn codegen_known_bridge(spec: KnownBridge<'_>) -> proc_macro2::TokenStream {
+    let KnownBridge {
+        bridge,
+        ret_type,
+        visibility,
+        wrapper_name,
+        known_args,
+        sync_bindings,
+        sync_args,
+        registration,
+        num_args,
+    } = spec;
+
+    let converted = known_args.iter().map(|arg| match arg {
+        Some(arg) => quote! {
+            match #arg.try_into() {
+                Ok(val) => val,
+                Err(err) => {
+                    *error = ::scheme_rs::value::Value::new(scope, err);
+                    return ::scheme_rs::value::Value::undefined();
+                }
+            }
+        },
+        None => quote!(scope),
+    });
+    let args: Vec<_> = known_args.iter().flatten().collect();
+    let call_inner = quote!(__inner__(#( #converted, )*));
+    let call_inner = if ret_type.is_result {
+        quote!(
+            let res = match #call_inner {
+                Ok(res) => res,
+                Err(err) => {
+                    *error = ::scheme_rs::value::Value::new(scope, err);
+                    return ::scheme_rs::value::Value::undefined();
+                }
+            };
+        )
+    } else {
+        quote!(let res = #call_inner;)
+    };
+    let call_inner = if ret_type.can_be_slow {
+        quote!(
+            #call_inner
+            let res = match res {
+                ::scheme_rs::proc::Known::Done(res) => res,
+                ::scheme_rs::proc::Known::Slow(app) => return exec.request(app),
+            };
+        )
+    } else {
+        call_inner
+    };
+
+    let known_type = format_ident!("Known{}x{}", args.len(), !ret_type.is_unit as usize);
+    let return_value = if ret_type.is_unit {
+        quote!({
+            let () = res;
+            ::scheme_rs::value::Value::null()
+        })
+    } else {
+        quote!(::scheme_rs::value::Value::new(scope, res))
+    };
+
+    let known_fn = quote! {
+        #[allow(unreachable_code, clippy::needless_question_mark)]
+        #visibility extern "C" fn #wrapper_name<'gc>(
+            #( #args: ::scheme_rs::value::Value<'gc>, )*
+            error: &mut ::scheme_rs::value::Value<'gc>,
+            exec: &mut ::scheme_rs::proc::Execution<'gc>,
+        ) -> ::scheme_rs::value::Value<'gc> {
+            #bridge
+
+            #[allow(unused)]
+            let scope = &exec.scope();
+            #call_inner
+            #return_value
+        }
+    };
+    let known_reg = submit_bridge(
+        &registration,
+        quote!(::scheme_rs::registry::Bridge::Known(::scheme_rs::proc::KnownFunc::#known_type(
+            #wrapper_name
+        ))),
+    );
+
+    if !ret_type.can_be_slow {
+        return quote! {
+            #known_fn
+            #known_reg
+        };
+    }
+
+    let sync_call = quote!(__inner__(#( #sync_args, )*));
+    let sync_call = if ret_type.is_result {
+        quote! {
+            let res = match #sync_call {
+                Ok(res) => res,
+                Err(err) => return ::scheme_rs::exceptions::raise(err, exec),
+            };
+        }
+    } else {
+        quote!(let res = #sync_call;)
+    };
+    let sync_return = if ret_type.is_unit {
+        quote!({
+            let () = res;
+            exec.call_cont([])
+        })
+    } else {
+        quote!(exec.call_cont([::scheme_rs::value::Value::new(scope, res)]))
+    };
+
+    let sync_fallback_fn = quote! {
+        #[allow(unreachable_code, clippy::needless_question_mark)]
+        #visibility extern "C" fn #wrapper_name<'gc>(
+            _proc: ::scheme_rs::proc::Procedure<'gc>,
+            arg1: ::scheme_rs::value::Value<'gc>,
+            arg2: ::scheme_rs::value::Value<'gc>,
+            arg3: ::scheme_rs::value::Value<'gc>,
+            arg4: ::scheme_rs::value::Value<'gc>,
+            rest: ::scheme_rs::value::Value<'gc>,
+            exec: &mut ::scheme_rs::proc::Execution<'gc>,
+        ) -> ::scheme_rs::proc::Application<'gc> {
+            #bridge
+
+            #[allow(unused)]
+            let scope = &exec.scope();
+            #[allow(unused)]
+            const NUM_ARGS: usize = #num_args;
+            #[allow(unused)]
+            const NUM_REQUIRED: usize = #num_args;
+            #(#sync_bindings)*
+            #sync_call
+            match res {
+                ::scheme_rs::proc::Known::Done(res) => #sync_return,
+                ::scheme_rs::proc::Known::Slow(app) => app,
+            }
+        }
+    };
+    let sync_fallback_reg = submit_bridge(
+        &registration,
+        quote!(::scheme_rs::registry::Bridge::Sync(#wrapper_name)),
+    );
+
+    quote! {
+        #[cfg(not(feature = "async"))]
+        #known_fn
+
+        #[cfg(feature = "async")]
+        #sync_fallback_fn
+
+        #[cfg(not(feature = "async"))]
+        #known_reg
+
+        #[cfg(feature = "async")]
+        #sync_fallback_reg
     }
 }
 
@@ -744,14 +1118,24 @@ pub fn derive_embeddable(input: TokenStream) -> TokenStream {
 }
 
 fn derive_embeddable_inner(input: DeriveInput) -> Result<proc_macro2::TokenStream> {
-    if !input.generics.params.is_empty() {
-        return Err(Error::new(
-            input.generics.span(),
-            "generics are currently not supported",
-        ));
-    }
+    // The lifetime of the values that the type holds.
+    let gc = match input.generics.params.iter().collect::<Vec<_>>()[..] {
+        [] => None,
+        [GenericParam::Lifetime(param)] => Some(param.lifetime.clone()),
+        _ => {
+            return Err(Error::new(
+                input.generics.span(),
+                "generics other than one lifetime are currently not supported",
+            ));
+        }
+    };
 
-    let ty = &input.ident;
+    let ident = &input.ident;
+    let (ty, scoped) = match &gc {
+        Some(gc) => (quote!(#ident<'static>), quote!(#ident<#gc>)),
+        None => (quote!(#ident), quote!(Self)),
+    };
+    let gc = gc.unwrap_or_else(|| parse_quote!('gc));
 
     let options = EmbeddableOptions::parse(&input.attrs)?;
 
@@ -793,28 +1177,40 @@ fn derive_embeddable_inner(input: DeriveInput) -> Result<proc_macro2::TokenStrea
             }
 
             #[::scheme_rs::registry::define(name = #constructor_name, lib = #lib)]
-            pub fn constructor_fn(
-                #( #constructor_args: ::scheme_rs::value::Value, )*
-            ) -> ::scheme_rs::Result<::scheme_rs::records::Embedded<#ty>> {
-                let constructor: fn(#(  #constructor_args: ::scheme_rs::value::Value,  )*) -> ::scheme_rs::Result<#ty> = #constructor;
-                (constructor)(#(#constructor_args,)*).map(::scheme_rs::records::Embedded::new)
+            pub fn constructor_fn<#gc>(
+                #( #constructor_args: ::scheme_rs::value::Value<#gc>, )*
+                scope: &::scheme_rs::gc::GcScope<#gc>,
+            ) -> ::scheme_rs::Result<::scheme_rs::records::Embedded<#gc, #ty>> {
+                let constructor: fn(
+                    #( #constructor_args: ::scheme_rs::value::Value<#gc>, )*
+                ) -> ::scheme_rs::Result<<#ty as ::scheme_rs::records::Embeddable>::Scoped<#gc>> = #constructor;
+                (constructor)(#(#constructor_args,)*)
+                    .map(|embedded| ::scheme_rs::records::Embedded::new(scope, embedded))
             }
 
             #[::scheme_rs::registry::define_syntax(name = #name, lib = #lib)]
-            pub fn record(
-                input: ::scheme_rs::records::Embedded<::scheme_rs::syntax::Syntax>
-            ) -> ::scheme_rs::Result<::scheme_rs::syntax::Syntax> {
+            pub fn record<'gc>(
+                input: ::scheme_rs::syntax::Syntax<'gc>,
+                scope: &::scheme_rs::gc::GcScope<'gc>,
+            ) -> ::scheme_rs::Result<::scheme_rs::syntax::Syntax<'gc>> {
                 match input.as_list() {
-                    Some([_, ::scheme_rs::syntax::Syntax::Identifier { ident, .. }, end]) if ident == "rtd" && end.is_null() => {
-                        Ok(::scheme_rs::syntax::Syntax::wrap(this_rtd().into(), input.span()))
+                    Some([_, kw, end])
+                        if end.is_null()
+                            && kw.as_ident().is_some_and(|ident| ident == "rtd") =>
+                    {
+                        Ok(::scheme_rs::syntax::Syntax::wrap(scope, this_rtd(scope).into(), input.span()))
                     }
-                    Some([_, ::scheme_rs::syntax::Syntax::Identifier { ident, .. }, end]) if ident == "rcd" && end.is_null() => {
+                    Some([_, kw, end])
+                        if end.is_null()
+                            && kw.as_ident().is_some_and(|ident| ident == "rcd") =>
+                    {
                         Ok(::scheme_rs::syntax::Syntax::wrap(
-                            ::scheme_rs::records::make_default_record_constructor_descriptor(this_rtd()).into(),
+                            scope,
+                            ::scheme_rs::records::make_default_record_constructor_descriptor(scope, this_rtd(scope)).into(),
                             input.span(),
                         ))
                     }
-                    _ => Err(::scheme_rs::exceptions::Exception::syntax(input.as_ref().clone(), None)),
+                    _ => Err(::scheme_rs::exceptions::Exception::syntax(input.root(scope), None)),
                 }
             }
         }
@@ -825,9 +1221,10 @@ fn derive_embeddable_inner(input: DeriveInput) -> Result<proc_macro2::TokenStrea
     let opaque = options.opaque.map(|opaque| quote!(opaque: #opaque,));
     let sealed = options.sealed.map(|sealed| quote!(sealed: #sealed,));
     let uid = options.uid.map(|uid| quote!(uid: #uid,));
-    let constructor = options
-        .constructor
-        .map(|constructor| quote!(constructor: #constructor,));
+    let constructor = options.constructor.map(|mut constructor| {
+        constructor.inputs.insert(0, parse_quote!(_));
+        quote!(constructor: #constructor,)
+    });
     let lib = options.lib.map(|lib| quote!(lib: #lib,));
 
     // Obtain all of the fields
@@ -896,12 +1293,12 @@ fn derive_embeddable_inner(input: DeriveInput) -> Result<proc_macro2::TokenStrea
             let ty = &field.ty;
             if matches!(field.options.field_ty, FieldType::Mutable) {
                 field_setters.push(quote!(
-                    #k => <#ty as ::scheme_rs::records::SetField>::set(&self.#ident, new_value)
+                    #k => <#ty as ::scheme_rs::records::SetField<#gc>>::set(&this.#ident, scope, new_value)
                 ));
             }
             if !matches!(field.options.field_ty, FieldType::Ignore) {
                 field_getters.push(quote!(
-                    #k => Ok(<#ty as ::scheme_rs::records::GetField>::get(&self.#ident))
+                    #k => Ok(<#ty as ::scheme_rs::records::GetField<#gc>>::get(&this.#ident, scope))
                 ));
                 k += 1;
             }
@@ -910,38 +1307,42 @@ fn derive_embeddable_inner(input: DeriveInput) -> Result<proc_macro2::TokenStrea
 
     let parent_ty = parent.as_ref().map(|parent| {
         let ty = &parent.ty;
+        let ty = with_lifetime(quote!(#ty), "static");
         quote!(parent: #ty,)
     });
     let parent = parent.as_ref().map(|parent| {
-        let field = &parent.ident;
+        let Parent { ident, ty } = parent;
+        let ty = with_lifetime(quote!(#ty), "static");
+        let borrow = Lifetime::new(&format!("'{}_borrow", gc.ident), gc.span());
         quote! {
-            fn parent(
-                &self,
-            ) -> Option<&dyn ::scheme_rs::records::Embeddable> {
-                Some(&self.#field as &dyn ::scheme_rs::records::Embeddable)
+            fn parent<#gc, #borrow>(
+                this: &#borrow Self::Scoped<#gc>
+            ) -> Option<::scheme_rs::records::EmbeddedRef<#gc, #borrow>> {
+                Some(::scheme_rs::records::EmbeddedRef::new::<#ty>(&this.#ident))
             }
         }
     });
 
     let fmt = match options.fmt {
         Some(fmt) => quote! {
-            fn fmt(
-                &self,
-                record: &::scheme_rs::records::Record,
-                f: &mut ::scheme_rs::fmt::Formatter<'_>
+            fn fmt<#gc>(
+                this: &Self::Scoped<#gc>,
+                record: &::scheme_rs::records::Record<#gc>,
+                f: &mut ::scheme_rs::fmt::Formatter<#gc, '_>
             ) -> ::std::fmt::Result {
-                (#fmt)(self, record, f)
+                (#fmt)(this, record, f)
             }
         },
         None => quote! {
-            fn fmt(
-                &self,
-                record: &::scheme_rs::records::Record,
-                f: &mut ::scheme_rs::fmt::Formatter<'_>
+            fn fmt<#gc>(
+                this: &Self::Scoped<#gc>,
+                record: &::scheme_rs::records::Record<#gc>,
+                f: &mut ::scheme_rs::fmt::Formatter<#gc, '_>
             ) -> ::std::fmt::Result {
+                let scope = f.scope();
                 let mut fmt_record = f.fmt_record(record.rtd().name);
 
-                for (name, field) in record.iter_all_fields() {
+                for (name, field) in record.iter_all_fields(&scope) {
                     fmt_record.entry(name, &field)?;
                 }
 
@@ -952,48 +1353,48 @@ fn derive_embeddable_inner(input: DeriveInput) -> Result<proc_macro2::TokenStrea
 
     let eq = options.eq.map(|eq| {
         quote! {
-            fn eq(&self, rhs: &::scheme_rs::records::Record) -> bool {
-                (#eq)(self, rhs)
+            fn eq<#gc>(this: &Self::Scoped<#gc>, rhs: &::scheme_rs::records::Record<#gc>) -> bool {
+                (#eq)(this, rhs)
             }
         }
     });
     let eqv = options.eqv.map(|eqv| {
         quote! {
-            fn eqv(&self, rhs: &::scheme_rs::records::Record) -> bool {
-                (#eqv)(self, rhs)
+            fn eqv<#gc>(this: &Self::Scoped<#gc>, rhs: &::scheme_rs::records::Record<#gc>) -> bool {
+                (#eqv)(this, rhs)
             }
         }
     });
     let equal = options.equal.map(|equal| {
         quote! {
-            fn equal(&self, rhs: &::scheme_rs::records::Record) -> bool {
-                (#equal)(self, rhs)
+            fn equal<#gc>(this: &Self::Scoped<#gc>, rhs: &::scheme_rs::records::Record<#gc>) -> bool {
+                (#equal)(this, rhs)
             }
         }
     });
 
     let eq_hash = options.eq_hash.map(|eq_hash| {
         quote! {
-            fn eq_hash(&self, hasher: &mut dyn ::std::hash::Hasher) {
-                (#eq_hash)(self, hasher)
+            fn eq_hash(this: &Self::Scoped<'_>, hasher: &mut dyn ::std::hash::Hasher) {
+                (#eq_hash)(this, hasher)
             }
         }
     });
     let eqv_hash = options.eqv_hash.map(|eqv_hash| {
         quote! {
-            fn eqv_hash(&self, hasher: &mut dyn ::std::hash::Hasher) {
-                (#eqv_hash)(self, hasher)
+            fn eqv_hash(this: &Self::Scoped<'_>, hasher: &mut dyn ::std::hash::Hasher) {
+                (#eqv_hash)(this, hasher)
             }
         }
     });
     let equal_hash = options.equal_hash.map(|equal_hash| {
         quote! {
-            fn equal_hash(
-                &self,
-                recursive: &mut ::scheme_rs::indexmap::IndexSet<::scheme_rs::value::Value>,
+            fn equal_hash<#gc>(
+                this: &Self::Scoped<#gc>,
+                recursive: &mut ::scheme_rs::indexmap::IndexSet<::scheme_rs::value::Value<#gc>>,
                 hasher: &mut dyn ::std::hash::Hasher
             ) {
-                (#equal_hash)(self, recursive, hasher)
+                (#equal_hash)(this, recursive, hasher)
             }
         }
     });
@@ -1001,8 +1402,11 @@ fn derive_embeddable_inner(input: DeriveInput) -> Result<proc_macro2::TokenStrea
     Ok(quote! {
         const _: () = {
             #[inline(always)]
-            fn this_rtd() -> ::scheme_rs::records::RecordTypeDescriptor {
+            fn this_rtd<'gc>(
+                scope: &::scheme_rs::gc::GcScope<'gc>,
+            ) -> ::scheme_rs::records::RecordTypeDescriptor<'gc> {
                 ::scheme_rs::records::rtd!(
+                    scope,
                     ty: #ty,
                     name: #name,
                     #parent_ty
@@ -1021,25 +1425,37 @@ fn derive_embeddable_inner(input: DeriveInput) -> Result<proc_macro2::TokenStrea
 
             #[automatically_derived]
             unsafe impl ::scheme_rs::records::Embeddable for #ty {
-                fn rtd() -> ::scheme_rs::records::RecordTypeDescriptor {
-                    this_rtd()
+                type Scoped<#gc> = #scoped;
+
+                fn rtd<'gc>(
+                    scope: &::scheme_rs::gc::GcScope<'gc>,
+                ) -> ::scheme_rs::records::RecordTypeDescriptor<'gc> {
+                    this_rtd(scope)
                 }
 
-                fn get_field(&self, k: usize) -> ::scheme_rs::Result<::scheme_rs::value::Value> {
+                fn get_field<#gc>(
+                    this: &Self::Scoped<#gc>,
+                    scope: &::scheme_rs::gc::GcScope<#gc>,
+                    k: usize,
+                ) -> ::scheme_rs::Result<::scheme_rs::value::Value<#gc>> {
                     match k {
                         #( #field_getters, )*
                         _ => Err(::scheme_rs::exceptions::Exception::error(format!("invalid record field: {k}")))
                     }
                 }
 
-                fn set_field(&self, k: usize, new_value: ::scheme_rs::value::Value) -> ::scheme_rs::Result<()> {
+                fn set_field<#gc>(
+                    this: &Self::Scoped<#gc>,
+                    scope: &::scheme_rs::gc::GcScope<#gc>,
+                    k: usize,
+                    new_value: ::scheme_rs::value::Value<#gc>,
+                ) -> ::scheme_rs::Result<()> {
                     match k {
                         #( #field_setters, )*
                         _ => return Err(::scheme_rs::exceptions::Exception::error(format!("invalid record field: {k}")))
                     }
                     Ok(())
                 }
-
 
                 #parent
 
@@ -1055,6 +1471,27 @@ fn derive_embeddable_inner(input: DeriveInput) -> Result<proc_macro2::TokenStrea
             }
         };
     })
+}
+
+/// The type with `lifetime` in place of each lifetime.
+fn with_lifetime(ty: proc_macro2::TokenStream, lifetime: &str) -> proc_macro2::TokenStream {
+    let mut after_quote = false;
+
+    ty.into_iter()
+        .map(|token| match token {
+            TokenTree::Ident(ident) if mem::take(&mut after_quote) => {
+                Ident::new(lifetime, ident.span()).into()
+            }
+            TokenTree::Group(group) => {
+                Group::new(group.delimiter(), with_lifetime(group.stream(), lifetime)).into()
+            }
+            TokenTree::Punct(punct) => {
+                after_quote = punct.as_char() == '\'';
+                punct.into()
+            }
+            token => token,
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -1216,8 +1653,8 @@ struct EmbeddableFields {
 /// the type cannot implement `Trace`. The `#[trace(skip)]` attribute specifies
 /// that the collector should ignore that field when tracing the type.
 ///
-/// Skipping a field is always safe, but can cause memory leaks if the field
-/// being skipped contains a `Gc`.
+/// Do not skip a field that contains a `Gc` or a `Value`, not even in a lock:
+/// what it refers to can leak. Keep a value that changes in a `ValueSlot`.
 ///
 /// `Trace` will also automatically add `Trace` bounds to generic parameters.
 /// To avoid this behavior, use the `#[trace(skip_bounds)]` attribute.
@@ -1264,6 +1701,10 @@ fn derive_trace_struct(
         _ => {
             return Ok(quote! {
                 unsafe impl ::scheme_rs::gc::Trace for #name {
+                    fn needs_finalize() -> bool {
+                        ::std::mem::needs_drop::<Self>()
+                    }
+
                     unsafe fn visit_children(&self, visitor: &mut dyn FnMut(::scheme_rs::gc::HeapObject)) {}
 
                     unsafe fn finalize(&mut self) {
@@ -1299,6 +1740,7 @@ fn derive_trace_struct(
         }
     }
 
+    let needs_finalize = needs_finalize(fields.iter())?;
     let (field_visits, field_drops): (Vec<_>, Vec<_>) = fields
         .iter()
         .enumerate()
@@ -1327,9 +1769,7 @@ fn derive_trace_struct(
                 }
             };
             let finalize = if skip_field {
-                quote! {
-                    core::ptr::drop_in_place(&mut self. #ident as *mut #ty);
-                }
+                drop_skipped(quote! { &mut self. #ident }, ty)
             } else if is_gc {
                 quote! {}
             } else {
@@ -1346,6 +1786,8 @@ fn derive_trace_struct(
         unsafe impl<#params> ::scheme_rs::gc::Trace for #name <#unbound_params>
         #where_clause
         {
+            #needs_finalize
+
             unsafe fn visit_children(&self, visitor: &mut dyn FnMut(::scheme_rs::gc::HeapObject)) {
                 #(
                     #field_visits
@@ -1367,6 +1809,12 @@ fn derive_trace_enum(
     data_enum: DataEnum,
     generics: Generics,
 ) -> syn::Result<proc_macro2::TokenStream> {
+    let needs_finalize = needs_finalize(
+        data_enum
+            .variants
+            .iter()
+            .flat_map(|variant| &variant.fields),
+    )?;
     let (visit_match_clauses, finalize_match_clauses): (Vec<_>, Vec<_>) = data_enum
         .variants
         .into_iter()
@@ -1424,9 +1872,7 @@ fn derive_trace_enum(
                     let skip_field = skip_field(attrs).unwrap();
 
                     if skip_field {
-                        quote! {
-                            core::ptr::drop_in_place(#accessor as *mut #ty);
-                        }
+                        drop_skipped(quote! { #accessor }, ty)
                     } else if is_gc(ty) {
                         quote! {}
                     } else {
@@ -1495,6 +1941,8 @@ fn derive_trace_enum(
         unsafe impl<#params> ::scheme_rs::gc::Trace for #name <#unbound_params>
         #where_clause
         {
+            #needs_finalize
+
             unsafe fn visit_children(&self, visitor: &mut dyn FnMut(::scheme_rs::gc::HeapObject)) {
                 match self {
                     #( #visit_match_clauses, )*
@@ -1510,6 +1958,40 @@ fn derive_trace_enum(
             }
         }
     })
+}
+
+fn needs_finalize<'a>(
+    fields: impl Iterator<Item = &'a Field>,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let flags = fields
+        .map(|field| {
+            let ty = &field.ty;
+            Ok(if skip_field(&field.attrs)? {
+                quote! { ::std::mem::needs_drop::<#ty>() }
+            } else if is_gc(ty) {
+                quote! { false }
+            } else {
+                quote! { <#ty as ::scheme_rs::gc::Trace>::needs_finalize() }
+            })
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
+
+    Ok(quote! {
+        fn needs_finalize() -> bool {
+            false #( || #flags )*
+        }
+    })
+}
+
+/// Drops a field that the collector does not trace. Requires `'static`: the
+/// drop happens at any time after the last use, so the field must not borrow.
+fn drop_skipped(field: proc_macro2::TokenStream, ty: &Type) -> proc_macro2::TokenStream {
+    quote! {{
+        fn borrows_nothing<T: 'static>(field: &mut T) -> *mut T {
+            field
+        }
+        core::ptr::drop_in_place::<#ty>(borrows_nothing(#field));
+    }}
 }
 
 fn skip_field(attrs: &[Attribute]) -> syn::Result<bool> {
@@ -1691,9 +2173,10 @@ impl RtdField {
 }
 
 struct Rtd {
+    scope: Expr,
     name: LitStr,
     ty: Type,
-    parent: Option<Expr>,
+    parent: Option<Type>,
     opaque: Option<Expr>,
     sealed: Option<LitBool>,
     uid: Option<LitStr>,
@@ -1713,6 +2196,8 @@ impl Parse for Rtd {
         let mut uid = None;
         let mut lib = None;
         let mut constructor: Option<ExprClosure> = None;
+        let scope = input.parse()?;
+        let _: Token![,] = input.parse()?;
         while !input.is_empty() {
             let keyword: Ident = input.parse()?;
 
@@ -1781,6 +2266,7 @@ impl Parse for Rtd {
         }
 
         Ok(Rtd {
+            scope,
             name,
             ty,
             parent,
@@ -1798,6 +2284,7 @@ impl Parse for Rtd {
 #[proc_macro]
 pub fn rtd(tokens: TokenStream) -> TokenStream {
     let Rtd {
+        scope,
         name,
         ty,
         parent,
@@ -1809,61 +2296,39 @@ pub fn rtd(tokens: TokenStream) -> TokenStream {
         lib,
     } = parse_macro_input!(tokens as Rtd);
 
-    let num_fields = fields.as_ref().map_or(0, Vec::len);
-    let num_embedded_fields = match &parent {
-        Some(parent) => quote!({
-            let parent = <#parent as ::scheme_rs::records::Embeddable>::rtd();
-            parent.embedded_vtable.map_or(0, |vt| vt.embedded_fields) + #num_fields
-        }),
-        None => {
-            quote!(#num_fields)
-        }
-    };
-
-    let num_inherited_fields = match &parent {
-        Some(parent) => quote!({
-            let parent = <#parent as ::scheme_rs::records::Embeddable>::rtd();
-            parent.num_fields()
-        }),
-        None => quote!(0),
-    };
-
     let fields = fields
         .into_iter()
         .flatten()
         .map(RtdField::into_token_stream)
         .collect::<Vec<_>>();
-    let inherits = match parent {
-        Some(parent) => quote!({
-            let parent = <#parent as ::scheme_rs::records::Embeddable>::rtd();
-            let mut inherits = parent.inherits.clone();
-            inherits.insert(::scheme_rs::by_address::ByAddress(parent.0));
-            inherits
-        }),
-        None => quote!(Default::default()),
+    let parent = match parent {
+        Some(parent) => quote!(Some(<#parent as ::scheme_rs::records::Embeddable>::rtd(scope))),
+        None => quote!(None),
     };
-    let embedded_constructor = match constructor {
+    let constructor = match constructor {
         Some(constructor) => {
-            let num_inputs = constructor.inputs.len();
-            let inputs = 0..num_inputs;
-            let types = inputs.clone().map(|_| quote!(::scheme_rs::value::Value));
-            quote!(Some({
-                ::scheme_rs::records::RustParentConstructor::new(
-                    |vals| {
-                        if vals.len() != #num_inputs {
-                            return Err(::scheme_rs::exceptions::Exception::wrong_num_of_args(#num_inputs, vals.len()));
-                        }
-                        let constructor: fn(#(#types,)*) -> ::scheme_rs::Result<_> = #constructor;
-                        let value = (constructor)(#(vals[#inputs].clone(),)*)?;
-                        Ok(Box::new(move |dst: *mut ()| {
-                            unsafe {
-                                dst.cast::<#ty>().write(value);
-                            }
-                        }))
-                    },
-                    #num_inputs
-                )
-            }))
+            let mut inputs = constructor.inputs.iter().map(|input| match input {
+                Pat::Type(PatType { pat, .. }) => pat,
+                pat => pat,
+            });
+            let Some(scope) = inputs.next() else {
+                return Error::new(constructor.span(), "the first argument must be the scope")
+                    .into_compile_error()
+                    .into();
+            };
+            let num_inputs = inputs.len();
+            let output = &constructor.output;
+            let body = &constructor.body;
+            quote!(Some(::scheme_rs::records::RustParentConstructor::new(
+                |scope, vals| {
+                    ::scheme_rs::records::construct::<#ty, #num_inputs>(
+                        scope,
+                        vals,
+                        |#scope, [ #( #inputs, )* ]| #output #body,
+                    )
+                },
+                #num_inputs,
+            )))
         }
         None => quote!(None),
     };
@@ -1874,34 +2339,44 @@ pub fn rtd(tokens: TokenStream) -> TokenStream {
         None => quote!(None),
     };
 
+    let scoped = with_lifetime(quote!(#ty), "gc");
+
     let bridge = lib.map(|lib| {
         let name = format!("{}-rtd", name.value());
         quote! {
-            #[::scheme_rs_macros::define(name = #name, lib = #lib)]
-            pub fn rtd() -> ::scheme_rs::value::Value {
-                ::scheme_rs::value::Value::from(RTD.clone())
+            #[::scheme_rs::registry::define(name = #name, lib = #lib)]
+            pub fn rtd<'gc>(scope: &::scheme_rs::gc::GcScope<'gc>) -> ::scheme_rs::value::Value<'gc> {
+                ::scheme_rs::value::Value::from(RTD.get(scope))
             }
         }
     });
 
     quote! {
         {
-            static RTD: ::std::sync::LazyLock<::scheme_rs::records::RecordTypeDescriptor> =
-                ::std::sync::LazyLock::new(|| ::scheme_rs::records::RecordTypeDescriptor(
-                    ::scheme_rs::records::Embedded::new(::scheme_rs::records::RecordTypeDescriptorInner {
-                        name: ::scheme_rs::symbols::Symbol::intern(#name),
-                        inherits: #inherits,
-                        opaque: #opaque,
-                        sealed: #sealed,
-                        uid: #uid,
-                        num_inherited_fields: #num_inherited_fields,
-                        fields: vec![ #( #fields, )* ].into_iter().collect(),
-                        embedded_constructor: #embedded_constructor,
-                        embedded_vtable: Some(::scheme_rs::records::EmbeddableVTable::new::<#ty>(#num_embedded_fields)),
-                    })
-                ));
+            static RTD: ::scheme_rs::records::StaticEmbedded<::scheme_rs::records::RecordTypeDescriptorInner<'static>> =
+                ::scheme_rs::records::StaticEmbedded::new(|scope| {
+                    // One pattern, so that neither expression sees a name of the other.
+                    let (opaque, constructor) = (#opaque, #constructor);
+                    unsafe {
+                        ::scheme_rs::records::RecordTypeDescriptorInner::of_rust_type::<#ty>(
+                            scope,
+                            ::scheme_rs::symbols::Symbol::intern(#name),
+                            #parent,
+                            #sealed,
+                            opaque,
+                            #uid,
+                            vec![ #( #fields, )* ],
+                            constructor,
+                        )
+                    }
+                });
             #bridge
-            RTD.clone()
+            #[allow(non_local_definitions)]
+            #[automatically_derived]
+            impl<'gc> ::scheme_rs::records::ScopedEmbeddable<'gc> for #scoped {
+                type Key = #ty;
+            }
+            ::scheme_rs::records::RecordTypeDescriptor(RTD.get(#scope))
         }
     }.into()
 }
@@ -1923,6 +2398,7 @@ impl Parse for DctField {
 struct DefineConditionType {
     scheme_name: LitStr,
     rust_name: Ident,
+    generics: Generics,
     lib: Option<LitStr>,
     parent: Type,
     constructor: Option<ExprClosure>,
@@ -1933,6 +2409,7 @@ impl Parse for DefineConditionType {
     fn parse(input: ParseStream) -> Result<Self> {
         let mut scheme_name = None;
         let mut rust_name = None;
+        let mut generics = Generics::default();
         let mut parent = None;
         let mut constructor = None;
         let mut fields = None;
@@ -1964,6 +2441,7 @@ impl Parse for DefineConditionType {
                 }
                 let _: Token![:] = input.parse()?;
                 rust_name = Some(input.parse()?);
+                generics = input.parse()?;
             } else if keyword == "parent" {
                 if parent.is_some() {
                     return Err(Error::new(keyword.span(), "duplicate definition of parent"));
@@ -2012,6 +2490,7 @@ impl Parse for DefineConditionType {
         Ok(DefineConditionType {
             scheme_name,
             rust_name,
+            generics,
             parent,
             constructor,
             fields,
@@ -2025,6 +2504,7 @@ pub fn define_condition_type(tokens: TokenStream) -> TokenStream {
     let DefineConditionType {
         scheme_name,
         rust_name,
+        generics,
         parent,
         constructor,
         fields,
@@ -2055,7 +2535,7 @@ pub fn define_condition_type(tokens: TokenStream) -> TokenStream {
     quote! {
         #[derive(Clone, ::scheme_rs::gc::Trace, ::scheme_rs::records::Embeddable)]
         #[scheme(#lib #constructor name = #scheme_name)]
-        pub struct #rust_name {
+        pub struct #rust_name #generics {
             #[parent]
             pub parent: #parent,
             #(
