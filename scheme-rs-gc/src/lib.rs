@@ -1,7 +1,5 @@
 //! Immix/LXR garbage-collected heap for scheme-rs.
 
-pub mod legacy;
-
 mod arena;
 mod array;
 mod barrier_log;

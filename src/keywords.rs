@@ -1,12 +1,13 @@
-use std::{
-    collections::HashMap,
-    sync::{LazyLock, Mutex},
-};
+use std::collections::HashMap;
+
+use parking_lot::Mutex;
+use scheme_rs_gc::RootedStatic;
 
 use crate::{
-    gc::Trace,
+    gc::{GcScope, Trace, with_rooted},
     records::{Embeddable, Embedded},
     registry::define,
+    strings::SchemeString,
     symbols::Symbol,
     value::Value,
 };
@@ -15,17 +16,17 @@ use crate::{
 #[scheme(name = "keyword", sealed = true, opaque = true)]
 pub struct Keyword(Symbol);
 
-static INTERNED: LazyLock<Mutex<HashMap<Symbol, Value>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+pub(crate) static INTERNED: RootedStatic<HashMap<Symbol, Value<'static>>> =
+    RootedStatic::new(|| Mutex::new(HashMap::new()));
 
 impl Keyword {
-    pub fn intern(name: &str) -> Value {
+    pub fn intern<'gc>(scope: &GcScope<'gc>, name: &str) -> Value<'gc> {
         let sym = Symbol::intern(name);
-        let mut cache = INTERNED.lock().unwrap();
-        cache
-            .entry(sym)
-            .or_insert_with(|| Value::from(Keyword(sym)))
-            .clone()
+        with_rooted(scope, &INTERNED, |cache| {
+            *cache
+                .entry(sym)
+                .or_insert_with(|| Value::new(scope, Keyword(sym)))
+        })
     }
 }
 
@@ -35,11 +36,14 @@ pub fn keyword_pred(obj: Value) -> bool {
 }
 
 #[define(name = "keyword->string", lib = "(srfi :88)")]
-pub fn keyword_to_string(kw: Embedded<Keyword>) -> String {
-    kw.0.to_str().to_string()
+pub fn keyword_to_string<'gc>(
+    scope: &GcScope<'gc>,
+    kw: Embedded<'gc, Keyword>,
+) -> SchemeString<'gc> {
+    SchemeString::new(scope, &kw.0.to_str())
 }
 
 #[define(name = "string->keyword", lib = "(srfi :88)")]
-pub fn string_to_keyword(s: Embedded<String>) -> Value {
-    Keyword::intern(&s)
+pub fn string_to_keyword<'gc>(scope: &GcScope<'gc>, s: SchemeString<'gc>) -> Value<'gc> {
+    Keyword::intern(scope, &s)
 }

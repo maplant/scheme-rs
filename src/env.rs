@@ -6,16 +6,16 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
-        LazyLock,
+        Arc, LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 #[cfg(feature = "async")]
-use async_lock::{RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
+use async_lock::{Mutex as Progress, MutexGuard as ProgressGuard, RwLock};
 use parking_lot::Mutex;
 #[cfg(not(feature = "async"))]
-use parking_lot::{RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
+use parking_lot::{Mutex as Progress, MutexGuard as ProgressGuard, RwLock};
 use scheme_rs_macros::{Embeddable, maybe_async, maybe_await};
 
 #[cfg(feature = "async")]
@@ -25,15 +25,15 @@ pub use crate::ast::{AllowList, ImportPolicy};
 use crate::{
     HashMap, HashSet,
     ast::{Definitions, ExportSet, ImportSet, LibraryName, LibrarySpec, ParseContext, Primitive},
-    cps::compile::Compiler,
+    cps::compile::evaluate,
     exceptions::Exception,
-    gc::{Gc, Trace},
-    proc::Procedure,
-    registry::{PRIMITIVES_LIB, RegistryInner},
+    gc::{GcScope, Mutator, RootedValue, Trace},
+    proc::{Procedure, RootedProcedure},
+    registry::{RegistryInner, primitives_lib},
     runtime::Runtime,
     symbols::Symbol,
-    syntax::{Identifier, Span, Syntax},
-    value::{Cell, Value},
+    syntax::{Identifier, RootedSyntax, Syntax},
+    value::{Cell, RootedCell, Value},
 };
 
 pub(crate) mod error {
@@ -49,8 +49,9 @@ pub(crate) mod error {
 #[derive(Clone)]
 pub(crate) enum TopLevelBinding {
     Unexpanded(TopLevelEnvironment),
-    Global(Global),
-    Keyword(Procedure),
+    /// A global and the environment that defines it.
+    Global(Global, TopLevelEnvironment),
+    Keyword(RootedProcedure),
     Primitive(Primitive),
 }
 
@@ -58,9 +59,15 @@ impl TopLevelBinding {
     fn lookup(binding: &Binding) -> Option<TopLevelBinding> {
         TOP_LEVEL_BINDINGS.lock().get(binding).cloned()
     }
+
+    pub(crate) fn define(self, binding: Binding) {
+        TOP_LEVEL_BINDINGS.lock().insert(binding, self);
+    }
 }
 
-pub(crate) static TOP_LEVEL_BINDINGS: LazyLock<Mutex<HashMap<Binding, TopLevelBinding>>> =
+/// Do not allocate in the GC heap with the lock held: that can wait for a pause,
+/// which waits for the threads that wait for the lock in a scope.
+static TOP_LEVEL_BINDINGS: LazyLock<Mutex<HashMap<Binding, TopLevelBinding>>> =
     LazyLock::new(|| Mutex::new(HashMap::default()));
 
 fn add_pending_top_level_binding(binding: Binding, origin: TopLevelEnvironment) {
@@ -70,12 +77,14 @@ fn add_pending_top_level_binding(binding: Binding, origin: TopLevelEnvironment) 
         .or_insert_with(|| TopLevelBinding::Unexpanded(origin));
 }
 
-#[derive(Trace)]
 pub(crate) struct TopLevelEnvironmentInner {
     pub(crate) kind: TopLevelKind,
     pub(crate) imports: RwLock<HashMap<Binding, TopLevelEnvironment>>,
     pub(crate) exports: HashMap<Symbol, Export>,
-    pub(crate) state: RwLock<LibraryState>,
+    /// Held while a thread expands or invokes the library. Others wait for this
+    /// lock, never for a long time for the lock of `state`.
+    pub(crate) progress: Progress<()>,
+    pub(crate) state: Mutex<LibraryState>,
     pub(crate) scope: Scope,
 }
 
@@ -85,7 +94,7 @@ impl TopLevelEnvironmentInner {
         imports: HashMap<Binding, TopLevelEnvironment>,
         exports: HashMap<Symbol, Symbol>,
         scope: Scope,
-        body: Syntax,
+        body: RootedSyntax,
     ) -> Self {
         let exports = exports
             .into_iter()
@@ -100,7 +109,8 @@ impl TopLevelEnvironmentInner {
             kind,
             imports: RwLock::new(imports),
             exports,
-            state: RwLock::new(LibraryState::Unexpanded(body)),
+            progress: Progress::default(),
+            state: Mutex::new(LibraryState::Unexpanded(body)),
             scope,
         }
     }
@@ -119,14 +129,14 @@ pub enum TopLevelKind {
     Program { path: PathBuf },
 }
 
-#[derive(Clone, Trace)]
+#[derive(Clone)]
 pub(crate) struct Import {
     /// The original binding of the identifier before being renamed.
     pub(crate) binding: Binding,
     pub(crate) origin: TopLevelEnvironment,
 }
 
-#[derive(Trace, Clone)]
+#[derive(Clone)]
 pub(crate) struct Export {
     pub(crate) binding: Binding,
     pub(crate) origin: Option<TopLevelEnvironment>,
@@ -134,11 +144,11 @@ pub(crate) struct Export {
 
 /// A top level environment such as a library, program, or REPL.
 #[derive(Trace, Clone)]
-pub struct TopLevelEnvironment(pub(crate) Gc<TopLevelEnvironmentInner>);
+pub struct TopLevelEnvironment(#[trace(skip)] pub(crate) Arc<TopLevelEnvironmentInner>);
 
 impl PartialEq for TopLevelEnvironment {
     fn eq(&self, rhs: &Self) -> bool {
-        Gc::ptr_eq(&self.0, &rhs.0)
+        Arc::ptr_eq(&self.0, &rhs.0)
     }
 }
 
@@ -149,7 +159,7 @@ impl Hash for TopLevelEnvironment {
     where
         H: Hasher,
     {
-        self.0.ptr.hash(state)
+        Arc::as_ptr(&self.0).hash(state)
     }
 }
 
@@ -160,15 +170,12 @@ impl TopLevelEnvironment {
         let import = Symbol::intern("import");
         let import_binding = crate::registry::primitive(import);
         add_binding(Identifier::from_symbol(import, scope), import_binding);
-        Self(Gc::new(TopLevelEnvironmentInner {
+        Self(Arc::new(TopLevelEnvironmentInner {
             kind: TopLevelKind::Repl,
             exports: HashMap::default(),
-            imports: RwLock::new(
-                [(import_binding, PRIMITIVES_LIB.get().unwrap().clone())]
-                    .into_iter()
-                    .collect(),
-            ),
-            state: RwLock::new(LibraryState::Invoked),
+            imports: RwLock::new([(import_binding, primitives_lib())].into_iter().collect()),
+            progress: Progress::default(),
+            state: Mutex::new(LibraryState::Invoked),
             scope,
         }))
     }
@@ -176,13 +183,14 @@ impl TopLevelEnvironment {
     pub(crate) fn new_program(path: &Path) -> Self {
         let _ = Runtime::handle();
         let scope = Scope::new();
-        Self(Gc::new(TopLevelEnvironmentInner {
+        Self(Arc::new(TopLevelEnvironmentInner {
             kind: TopLevelKind::Program {
                 path: path.to_path_buf(),
             },
             exports: HashMap::default(),
             imports: RwLock::new(HashMap::default()),
-            state: RwLock::new(LibraryState::Invoked),
+            progress: Progress::default(),
+            state: Mutex::new(LibraryState::Invoked),
             scope,
         }))
     }
@@ -192,10 +200,11 @@ impl TopLevelEnvironment {
     }
 
     #[maybe_async]
-    pub fn from_spec(spec: LibrarySpec, path: PathBuf) -> Result<Self, Exception> {
+    pub fn from_spec(m: &mut Mutator, spec: LibrarySpec, path: PathBuf) -> Result<Self, Exception> {
         let registry = Runtime::handle().get_registry();
-        let mut registry_inner = maybe_await!(registry.0.write());
+        let mut registry_inner = maybe_await!(registry.write(m));
         maybe_await!(Self::from_spec_with_scope(
+            m,
             spec,
             path,
             Scope::new(),
@@ -205,6 +214,7 @@ impl TopLevelEnvironment {
 
     #[maybe_async]
     pub(crate) fn from_spec_with_scope(
+        m: &mut Mutator,
         spec: LibrarySpec,
         path: PathBuf,
         library_scope: Scope,
@@ -217,7 +227,7 @@ impl TopLevelEnvironment {
         for lib_import in spec.imports.import_sets.into_iter() {
             // Record the import edge (and reject import cycles) before loading.
             registry.check_for_circular_dependencies(&spec.name.name, lib_import.library_name())?;
-            for (name, import) in maybe_await!(registry.import(lib_import))? {
+            for (name, import) in maybe_await!(registry.import(m, lib_import))? {
                 if let Some(prev_binding) = bound_names.get(&name)
                     && prev_binding != &import.binding
                 {
@@ -249,7 +259,7 @@ impl TopLevelEnvironment {
                             &spec.name.name,
                             lib_import.library_name(),
                         )?;
-                        for (name, import) in maybe_await!(registry.import(lib_import))? {
+                        for (name, import) in maybe_await!(registry.import(m, lib_import))? {
                             if let Some(prev_binding) = bound_names.get(&name)
                                 && prev_binding != &import.binding
                             {
@@ -271,9 +281,9 @@ impl TopLevelEnvironment {
         }
 
         let mut body = spec.body;
-        body.add_scope(library_scope);
+        body.add_scope(m, library_scope);
 
-        Ok(Self(Gc::new(TopLevelEnvironmentInner::new(
+        Ok(Self(Arc::new(TopLevelEnvironmentInner::new(
             TopLevelKind::Libary {
                 name: spec.name,
                 path: Some(path),
@@ -289,58 +299,90 @@ impl TopLevelEnvironment {
     /// the values. The `import_policy` controls which libraries may be imported;
     /// use `ImportPolicy::Allow` to permit all imports, or provide an allowlist
     /// of specific libraries.
+    ///
+    /// # Panics
+    ///
+    /// If the thread is in a scope.
     #[maybe_async]
     pub fn eval(
         &self,
+        m: &mut Mutator,
         import_policy: impl Into<ImportPolicy>,
         code: &str,
-    ) -> Result<Vec<Value>, Exception> {
-        let mut sexprs = Syntax::from_str(code, None)?;
-        sexprs.add_scope(self.0.scope);
-        let Some([body @ .., end]) = sexprs.as_list() else {
+    ) -> Result<Vec<RootedValue>, Exception> {
+        let mut sexprs = Syntax::from_text(m, code, None)?;
+        sexprs.add_scope(m, self.0.scope);
+        let Some(list) = sexprs.as_list(m) else {
             return Err(Exception::syntax(sexprs, None));
         };
-        if !end.is_null() {
+        let Some((end, body)) = list.split_last() else {
+            return Err(Exception::syntax(sexprs, None));
+        };
+        if !end.is_null(m) {
             return Err(Exception::syntax(sexprs, None));
         }
         let ctxt = ParseContext::new(import_policy);
         let mut mutable_vars = HashSet::default();
         let body = maybe_await!(Definitions::parse(
+            m,
             &ctxt,
             body,
             &Environment::Top(self.clone()),
             &sexprs,
             &mut mutable_vars,
         ))?;
-        maybe_await!(Compiler::new(mutable_vars).compile(Runtime::handle(), &body))
+        maybe_await!(evaluate(m, mutable_vars, &body))
     }
 
+    /// As [`Self::eval`], for one expression that is already parsed.
+    ///
+    /// # Panics
+    ///
+    /// If the thread is in a scope.
     #[maybe_async]
     pub fn eval_sexpr(
         &self,
+        m: &mut Mutator,
         import_policy: impl Into<ImportPolicy>,
-        mut sexpr: Syntax,
-    ) -> Result<Vec<Value>, Exception> {
+        mut sexpr: RootedSyntax,
+    ) -> Result<Vec<RootedValue>, Exception> {
         let ctxt = ParseContext::new(import_policy);
-        sexpr.add_scope(self.0.scope);
+        sexpr.add_scope(m, self.0.scope);
         let mut mutable_vars = HashSet::default();
         let body = std::slice::from_ref(&sexpr);
         let body = maybe_await!(Definitions::parse(
+            m,
             &ctxt,
             body,
             &Environment::Top(self.clone()),
             &sexpr,
             &mut mutable_vars,
         ))?;
-        maybe_await!(Compiler::new(mutable_vars).compile(Runtime::handle(), &body))
+        maybe_await!(evaluate(m, mutable_vars, &body))
+    }
+
+    /// Imports what `import_set` names, for example `"(rnrs)"` or
+    /// `"(only (rnrs lists) fold-left)"`.
+    ///
+    /// # Panics
+    ///
+    /// If the thread is in a scope.
+    #[maybe_async]
+    pub fn import(&self, m: &mut Mutator, import_set: &str) -> Result<(), Exception> {
+        let import_set = m.enter(|scope| self.parse_import_set(scope, import_set))?;
+        maybe_await!(self.import_set(m, import_set))
     }
 
     #[maybe_async]
-    pub fn import(&self, import_set: ImportSet) -> Result<(), Exception> {
+    pub(crate) fn import_set(
+        &self,
+        m: &mut Mutator,
+        import_set: ImportSet,
+    ) -> Result<(), Exception> {
         let registry = Runtime::handle().get_registry();
-        let mut registry_inner = maybe_await!(registry.0.write());
+        let mut registry_inner = maybe_await!(registry.write(m));
         let scopes = import_set.library_ref().scopes.clone();
-        let imports = maybe_await!(registry_inner.import(import_set))?;
+        let imports = maybe_await!(registry_inner.import(m, import_set))?;
         let mut this_imports = maybe_await!(self.0.imports.write());
         for (sym, import) in imports {
             match this_imports.entry(import.binding) {
@@ -364,28 +406,45 @@ impl TopLevelEnvironment {
         Ok(())
     }
 
-    #[maybe_async]
-    pub(crate) fn maybe_expand(&self) -> Result<(), Exception> {
-        let mut this_state = maybe_await!(self.0.state.write());
-        let body = if let LibraryState::Unexpanded(body) = &mut *this_state {
-            let body = std::mem::replace(
-                body,
-                Syntax::Wrapped {
-                    value: Value::undefined(),
-                    span: Span::default(),
-                },
-            );
-            *this_state = LibraryState::Expanding;
-            body
-        } else {
-            return Ok(());
-        };
+    /// The caller must be outside of a scope, because the thread that holds the lock
+    /// can wait for a compilation.
+    #[cfg(not(feature = "async"))]
+    fn lock_progress(&self, _: &Mutator) -> ProgressGuard<'_, ()> {
+        self.0.progress.lock()
+    }
 
-        let this_state = RwLockWriteGuard::downgrade_to_upgradable(this_state);
+    #[cfg(feature = "async")]
+    async fn lock_progress(&self, _: &mut Mutator) -> ProgressGuard<'_, ()> {
+        self.0.progress.lock().await
+    }
+
+    #[maybe_async]
+    pub(crate) fn maybe_expand(&self, m: &mut Mutator) -> Result<(), Exception> {
+        let _progress = maybe_await!(self.lock_progress(m));
+        maybe_await!(self.expand(m))
+    }
+
+    /// The caller holds the lock of `progress`.
+    #[maybe_async]
+    fn expand(&self, m: &mut Mutator) -> Result<(), Exception> {
+        let body = {
+            let mut state = self.0.state.lock();
+            let LibraryState::Unexpanded(body) = &*state else {
+                return Ok(());
+            };
+            let body = body.clone();
+            *state = LibraryState::Expanding;
+            body
+        };
         let env = Environment::from(self.clone());
         let mut mutable_vars = HashSet::default();
-        let expanded = maybe_await!(Definitions::parse_lib_body(&body, &env, &mut mutable_vars))?;
-        *maybe_await!(RwLockUpgradableReadGuard::upgrade(this_state)) = LibraryState::Expanded {
+        let expanded = maybe_await!(Definitions::parse_lib_body(
+            m,
+            &body,
+            &env,
+            &mut mutable_vars
+        ))?;
+        *self.0.state.lock() = LibraryState::Expanded {
             expanded,
             mutable_vars,
         };
@@ -393,24 +452,25 @@ impl TopLevelEnvironment {
     }
 
     #[maybe_async]
-    pub(crate) fn maybe_invoke(&self) -> Result<(), Exception> {
-        maybe_await!(self.maybe_expand())?;
+    pub(crate) fn maybe_invoke(&self, m: &mut Mutator) -> Result<(), Exception> {
+        let _progress = maybe_await!(self.lock_progress(m));
+        maybe_await!(self.expand(m))?;
 
-        let mut this_state = maybe_await!(self.0.state.write());
-        let (defn_body, mutable_vars) =
-            match std::mem::replace(&mut *this_state, LibraryState::Invalid) {
+        let (defn_body, mutable_vars) = {
+            let mut state = self.0.state.lock();
+            match std::mem::replace(&mut *state, LibraryState::Invalid) {
                 LibraryState::Expanded {
                     expanded,
                     mutable_vars,
                 } => (expanded, mutable_vars),
-                state => {
-                    *this_state = state;
+                other => {
+                    *state = other;
                     return Ok(());
                 }
-            };
-        let this_state = RwLockWriteGuard::downgrade_to_upgradable(this_state);
-        let _ = maybe_await!(Compiler::new(mutable_vars).compile(Runtime::handle(), &defn_body))?;
-        *maybe_await!(RwLockUpgradableReadGuard::upgrade(this_state)) = LibraryState::Invoked;
+            }
+        };
+        let _ = maybe_await!(evaluate(m, mutable_vars, &defn_body))?;
+        *self.0.state.lock() = LibraryState::Invoked;
         Ok(())
     }
 
@@ -418,85 +478,106 @@ impl TopLevelEnvironment {
         matches!(self.0.kind, TopLevelKind::Repl)
     }
 
-    pub fn def_var(&self, binding: Binding, name: Symbol, value: Value) -> Global {
+    pub fn def_var<'gc>(
+        &self,
+        scope: &GcScope<'gc>,
+        binding: Binding,
+        name: Symbol,
+        value: Value<'gc>,
+    ) -> Global {
         let mutable = self.0.exports.get(&name).map(|export| export.binding) != Some(binding);
-        let mut top_level_binds = TOP_LEVEL_BINDINGS.lock();
-        match top_level_binds.entry(binding) {
-            Entry::Occupied(mut occup) => match occup.get_mut() {
-                TopLevelBinding::Global(global) => global.clone(),
-                occup => {
-                    let global = Global::new(name, Cell::new(value), mutable, self.clone());
-                    *occup = TopLevelBinding::Global(global.clone());
-                    global
-                }
-            },
-            Entry::Vacant(vacant) => {
-                let global = Global::new(name, Cell::new(value), mutable, self.clone());
-                vacant.insert(TopLevelBinding::Global(global.clone()));
-                global
-            }
+        let global = Global::new(scope, name, Cell::new(scope, value), mutable);
+        let mut bindings = TOP_LEVEL_BINDINGS.lock();
+        if let Some(TopLevelBinding::Global(defined, _)) = bindings.get(&binding) {
+            return defined.clone();
         }
+        bindings.insert(
+            binding,
+            TopLevelBinding::Global(global.clone(), self.clone()),
+        );
+        global
     }
 
     #[cfg(not(feature = "async"))]
-    pub fn lookup_var(&self, binding: Binding) -> Result<Option<Global>, Exception> {
-        self.lookup_var_inner(binding)
+    pub fn lookup_var(
+        &self,
+        m: &mut Mutator,
+        binding: Binding,
+    ) -> Result<Option<Global>, Exception> {
+        self.lookup_var_inner(m, binding)
     }
 
     #[cfg(feature = "async")]
-    pub(crate) fn lookup_var(
-        &self,
+    pub(crate) fn lookup_var<'a>(
+        &'a self,
+        m: &'a mut Mutator,
         binding: Binding,
-    ) -> BoxFuture<'_, Result<Option<Global>, Exception>> {
-        Box::pin(self.lookup_var_inner(binding))
+    ) -> BoxFuture<'a, Result<Option<Global>, Exception>> {
+        Box::pin(self.lookup_var_inner(m, binding))
     }
 
     #[maybe_async]
-    pub fn lookup_var_inner(&self, binding: Binding) -> Result<Option<Global>, Exception> {
+    pub fn lookup_var_inner(
+        &self,
+        m: &mut Mutator,
+        binding: Binding,
+    ) -> Result<Option<Global>, Exception> {
         match TopLevelBinding::lookup(&binding) {
             Some(TopLevelBinding::Unexpanded(unexpanded)) => {
-                maybe_await!(unexpanded.maybe_expand())?;
-                maybe_await!(self.lookup_var(binding))
+                maybe_await!(unexpanded.maybe_expand(m))?;
+                maybe_await!(self.lookup_var(m, binding))
             }
-            Some(TopLevelBinding::Global(global)) => {
-                if *self != global.origin {
-                    maybe_await!(global.origin.maybe_invoke())?;
+            Some(TopLevelBinding::Global(global, origin)) => {
+                if *self != origin {
+                    maybe_await!(origin.maybe_invoke(m))?;
                 }
-                Ok(Some(global.clone()))
+                Ok(Some(global))
             }
             _ => Ok(None),
         }
     }
 
-    pub fn def_keyword(&self, binding: Binding, transformer: Procedure) {
-        TOP_LEVEL_BINDINGS
-            .lock()
-            .insert(binding, TopLevelBinding::Keyword(transformer));
+    pub fn def_keyword<'gc>(
+        &self,
+        scope: &GcScope<'gc>,
+        binding: Binding,
+        transformer: Procedure<'gc>,
+    ) {
+        TopLevelBinding::Keyword(RootedProcedure::new(scope, transformer)).define(binding);
     }
 
     #[cfg(not(feature = "async"))]
-    pub fn lookup_keyword(&self, binding: Binding) -> Result<Option<Procedure>, Exception> {
-        self.lookup_keyword_inner(binding)
+    pub fn lookup_keyword(
+        &self,
+        m: &mut Mutator,
+        binding: Binding,
+    ) -> Result<Option<RootedProcedure>, Exception> {
+        self.lookup_keyword_inner(m, binding)
     }
 
     #[cfg(feature = "async")]
-    pub(crate) fn lookup_keyword(
-        &self,
+    pub(crate) fn lookup_keyword<'a>(
+        &'a self,
+        m: &'a mut Mutator,
         binding: Binding,
-    ) -> BoxFuture<'_, Result<Option<Procedure>, Exception>> {
-        Box::pin(self.lookup_keyword_inner(binding))
+    ) -> BoxFuture<'a, Result<Option<RootedProcedure>, Exception>> {
+        Box::pin(self.lookup_keyword_inner(m, binding))
     }
 
     #[maybe_async]
-    pub fn lookup_keyword_inner(&self, binding: Binding) -> Result<Option<Procedure>, Exception> {
+    pub fn lookup_keyword_inner(
+        &self,
+        m: &mut Mutator,
+        binding: Binding,
+    ) -> Result<Option<RootedProcedure>, Exception> {
         if let Some(origin) = { maybe_await!(self.0.imports.read()).get(&binding).cloned() } {
-            maybe_await!(origin.maybe_expand())?;
-            maybe_await!(origin.lookup_keyword(binding))
+            maybe_await!(origin.maybe_expand(m))?;
+            maybe_await!(origin.lookup_keyword(m, binding))
         } else {
             match TopLevelBinding::lookup(&binding) {
                 Some(TopLevelBinding::Unexpanded(unexpanded)) => {
-                    maybe_await!(unexpanded.maybe_expand())?;
-                    maybe_await!(self.lookup_keyword(binding))
+                    maybe_await!(unexpanded.maybe_expand(m))?;
+                    maybe_await!(self.lookup_keyword(m, binding))
                 }
                 Some(TopLevelBinding::Keyword(kw)) => Ok(Some(kw)),
                 _ => Ok(None),
@@ -505,17 +586,20 @@ impl TopLevelEnvironment {
     }
 
     pub fn lookup_primitive(&self, binding: Binding) -> Option<Primitive> {
-        if let Some(TopLevelBinding::Primitive(primitive)) = TOP_LEVEL_BINDINGS.lock().get(&binding)
-        {
-            Some(*primitive)
+        if let Some(TopLevelBinding::Primitive(primitive)) = TopLevelBinding::lookup(&binding) {
+            Some(primitive)
         } else {
             None
         }
     }
 
-    pub fn parse_import_set(&self, import_set: &str) -> Result<ImportSet, Exception> {
+    fn parse_import_set(
+        &self,
+        scope: &GcScope<'_>,
+        import_set: &str,
+    ) -> Result<ImportSet, Exception> {
         let scopes = [self.scope()].into_iter().collect();
-        ImportSet::from_str(import_set, scopes)
+        ImportSet::from_str(scope, import_set, scopes)
     }
 }
 
@@ -527,11 +611,12 @@ impl fmt::Debug for TopLevelEnvironment {
 
 // TODO: Use these states to detect circular dependencies when we do our DFS.
 // Or, alternatively, just handle circular dependencies like Guile does.
-#[derive(Trace, Debug)]
+#[derive(Debug)]
 pub(crate) enum LibraryState {
     Invalid,
     BridgesDefined,
-    Unexpanded(Syntax),
+    /// The body, a [`Syntax`].
+    Unexpanded(RootedSyntax),
     Expanding,
     Expanded {
         expanded: Definitions,
@@ -540,15 +625,15 @@ pub(crate) enum LibraryState {
     Invoked,
 }
 
-#[derive(Trace, PartialEq, Debug, Clone)]
+#[derive(Debug, Clone)]
 enum LocalBinding {
     Var(Local),
-    Keyword(Procedure),
+    Keyword(RootedProcedure),
     Pattern(Local, usize),
     Imported(TopLevelEnvironment),
 }
 
-#[derive(Trace, Debug)]
+#[derive(Debug)]
 pub(crate) struct LexicalContour {
     up: Environment,
     bindings: Mutex<HashMap<Binding, LocalBinding>>,
@@ -564,30 +649,38 @@ impl LexicalContour {
         local
     }
 
-    fn def_keyword(&self, binding: Binding, transformer: Procedure) {
-        self.bindings
-            .lock()
-            .insert(binding, LocalBinding::Keyword(transformer));
+    fn def_keyword<'gc>(
+        &self,
+        scope: &GcScope<'gc>,
+        binding: Binding,
+        transformer: Procedure<'gc>,
+    ) {
+        let transformer = LocalBinding::Keyword(RootedProcedure::new(scope, transformer));
+        self.bindings.lock().insert(binding, transformer);
     }
 
     #[maybe_async]
-    fn lookup_keyword(&self, binding: Binding) -> Result<Option<Procedure>, Exception> {
+    fn lookup_keyword(
+        &self,
+        m: &mut Mutator,
+        binding: Binding,
+    ) -> Result<Option<RootedProcedure>, Exception> {
         if let Some(bound) = { self.bindings.lock().get(&binding).cloned() } {
             match bound {
-                LocalBinding::Keyword(transformer) => Ok(Some(transformer.clone())),
+                LocalBinding::Keyword(transformer) => Ok(Some(transformer)),
                 LocalBinding::Imported(imported) => {
-                    maybe_await!(imported.maybe_expand())?;
-                    maybe_await!(imported.lookup_keyword(binding))
+                    maybe_await!(imported.maybe_expand(m))?;
+                    maybe_await!(imported.lookup_keyword(m, binding))
                 }
                 _ => Ok(None),
             }
         } else {
-            maybe_await!(self.up.lookup_keyword(binding))
+            maybe_await!(self.up.lookup_keyword(m, binding))
         }
     }
 
     #[maybe_async]
-    fn lookup_var(&self, binding: Binding) -> Result<Option<Var>, Exception> {
+    fn lookup_var(&self, m: &mut Mutator, binding: Binding) -> Result<Option<Var>, Exception> {
         if let Some(bound) = { self.bindings.lock().get(&binding).cloned() } {
             match bound {
                 LocalBinding::Var(local) => Ok(Some(Var::Local(local))),
@@ -595,13 +688,13 @@ impl LexicalContour {
                     // It is not possible for a local scope to import its
                     // containing top level environment, so we can always invoke
                     // here
-                    maybe_await!(imported.maybe_invoke())?;
-                    Ok(maybe_await!(imported.lookup_var(binding))?.map(Var::Global))
+                    maybe_await!(imported.maybe_invoke(m))?;
+                    Ok(maybe_await!(imported.lookup_var(m, binding))?.map(Var::Global))
                 }
                 _ => Ok(None),
             }
         } else {
-            maybe_await!(self.up.lookup_var(binding))
+            maybe_await!(self.up.lookup_var(m, binding))
         }
     }
 
@@ -628,9 +721,9 @@ impl LexicalContour {
     }
 
     #[maybe_async]
-    pub fn import(&self, import_set: ImportSet) -> Result<(), Exception> {
+    pub fn import_set(&self, m: &mut Mutator, import_set: ImportSet) -> Result<(), Exception> {
         let registry = Runtime::handle().get_registry();
-        let mut registry_inner = maybe_await!(registry.0.write());
+        let mut registry_inner = maybe_await!(registry.write(m));
 
         // Check for circular dependencies:
         if let TopLevelKind::Libary { name, .. } = &self.fetch_top().0.kind {
@@ -639,7 +732,7 @@ impl LexicalContour {
         }
 
         let scopes = import_set.library_ref().scopes.clone();
-        let imports = maybe_await!(registry_inner.import(import_set))?;
+        let imports = maybe_await!(registry_inner.import(m, import_set))?;
         let mut bindings = self.bindings.lock();
 
         for (sym, import) in imports {
@@ -675,12 +768,12 @@ impl LexicalContour {
 #[scheme(sealed = true, opaque = true)]
 pub(crate) enum Environment {
     Top(TopLevelEnvironment),
-    LexicalContour(Gc<LexicalContour>),
+    LexicalContour(#[trace(skip)] Arc<LexicalContour>),
 }
 
 impl Environment {
     pub fn new_lexical_contour(&self, scope: Scope) -> Self {
-        Self::LexicalContour(Gc::new(LexicalContour {
+        Self::LexicalContour(Arc::new(LexicalContour {
             up: self.clone(),
             bindings: Mutex::new(HashMap::default()),
             scope,
@@ -697,16 +790,13 @@ impl Environment {
         let inner_contour = LexicalContour {
             up: top_env,
             bindings: Mutex::new(
-                [(
-                    import_binding,
-                    LocalBinding::Imported(PRIMITIVES_LIB.get().unwrap().clone()),
-                )]
-                .into_iter()
-                .collect(),
+                [(import_binding, LocalBinding::Imported(primitives_lib()))]
+                    .into_iter()
+                    .collect(),
             ),
             scope: inner_scope,
         };
-        Self::LexicalContour(Gc::new(inner_contour))
+        Self::LexicalContour(Arc::new(inner_contour))
     }
 
     pub fn new_syntax_case_contour(
@@ -715,7 +805,7 @@ impl Environment {
         expansion: Local,
         vars: HashMap<Binding, usize>,
     ) -> Self {
-        Self::LexicalContour(Gc::new(LexicalContour {
+        Self::LexicalContour(Arc::new(LexicalContour {
             up: self.clone(),
             bindings: Mutex::new(
                 vars.into_iter()
@@ -726,55 +816,71 @@ impl Environment {
         }))
     }
 
-    pub fn def_var(&self, binding: Binding, name: Symbol) -> Var {
+    pub fn def_var(&self, m: &mut Mutator, binding: Binding, name: Symbol) -> Var {
         match self {
-            Self::Top(top) => Var::Global(top.def_var(binding, name, Value::undefined())),
+            Self::Top(top) => {
+                Var::Global(m.enter(|scope| top.def_var(scope, binding, name, Value::undefined())))
+            }
             Self::LexicalContour(lc) => Var::Local(lc.def_var(binding, name)),
         }
     }
 
-    pub fn def_keyword(&self, binding: Binding, transformer: Procedure) {
+    pub fn def_keyword<'gc>(
+        &self,
+        scope: &GcScope<'gc>,
+        binding: Binding,
+        transformer: Procedure<'gc>,
+    ) {
         match self {
-            Self::Top(top) => top.def_keyword(binding, transformer),
-            Self::LexicalContour(lc) => lc.def_keyword(binding, transformer),
+            Self::Top(top) => top.def_keyword(scope, binding, transformer),
+            Self::LexicalContour(lc) => lc.def_keyword(scope, binding, transformer),
         }
     }
 
     #[cfg(not(feature = "async"))]
-    pub fn lookup_keyword(&self, binding: Binding) -> Result<Option<Procedure>, Exception> {
+    pub fn lookup_keyword(
+        &self,
+        m: &mut Mutator,
+        binding: Binding,
+    ) -> Result<Option<RootedProcedure>, Exception> {
         match self {
-            Self::Top(top) => top.lookup_keyword(binding),
-            Self::LexicalContour(lc) => lc.lookup_keyword(binding),
+            Self::Top(top) => top.lookup_keyword(m, binding),
+            Self::LexicalContour(lc) => lc.lookup_keyword(m, binding),
         }
     }
 
     #[cfg(feature = "async")]
-    pub fn lookup_keyword(
-        &self,
+    pub fn lookup_keyword<'a>(
+        &'a self,
+        m: &'a mut Mutator,
         binding: Binding,
-    ) -> BoxFuture<'_, Result<Option<Procedure>, Exception>> {
+    ) -> BoxFuture<'a, Result<Option<RootedProcedure>, Exception>> {
         Box::pin(async move {
             match self {
-                Self::Top(top) => top.lookup_keyword(binding).await,
-                Self::LexicalContour(lc) => lc.lookup_keyword(binding).await,
+                Self::Top(top) => top.lookup_keyword(m, binding).await,
+                Self::LexicalContour(lc) => lc.lookup_keyword(m, binding).await,
             }
         })
     }
 
     #[cfg(not(feature = "async"))]
-    pub fn lookup_var(&self, binding: Binding) -> Result<Option<Var>, Exception> {
+    pub fn lookup_var(&self, m: &mut Mutator, binding: Binding) -> Result<Option<Var>, Exception> {
         match self {
-            Self::Top(top) => Ok(top.lookup_var(binding)?.map(Var::Global)),
-            Self::LexicalContour(lc) => lc.lookup_var(binding),
+            Self::Top(top) => Ok(top.lookup_var(m, binding)?.map(Var::Global)),
+            Self::LexicalContour(lc) => lc.lookup_var(m, binding),
         }
     }
 
     #[cfg(feature = "async")]
-    pub fn lookup_var(&self, binding: Binding) -> BoxFuture<'_, Result<Option<Var>, Exception>> {
+    pub fn lookup_var<'a>(
+        &'a self,
+        m: &'a mut Mutator,
+        binding: Binding,
+    ) -> BoxFuture<'a, Result<Option<Var>, Exception>> {
         Box::pin(async move {
             match self {
-                Self::Top(top) => Ok(top.lookup_var(binding).await?.map(Var::Global)),
-                Self::LexicalContour(lc) => lc.lookup_var(binding).await,
+                Self::Top(top) => Ok(top.lookup_var(m, binding).await?.map(Var::Global)),
+                Self::LexicalContour(lc) => lc.lookup_var(m, binding).await,
             }
         })
     }
@@ -805,10 +911,10 @@ impl Environment {
     }
 
     #[maybe_async]
-    pub fn import(&self, import_set: ImportSet) -> Result<(), Exception> {
+    pub fn import_set(&self, m: &mut Mutator, import_set: ImportSet) -> Result<(), Exception> {
         match self {
-            Self::Top(top) => maybe_await!(top.import(import_set)),
-            Self::LexicalContour(lc) => maybe_await!(lc.import(import_set)),
+            Self::Top(top) => maybe_await!(top.import_set(m, import_set)),
+            Self::LexicalContour(lc) => maybe_await!(lc.import_set(m, import_set)),
         }
     }
 
@@ -819,9 +925,13 @@ impl Environment {
         }
     }
 
-    pub fn parse_import_set(&self, import_set: &str) -> Result<ImportSet, Exception> {
+    pub fn parse_import_set(
+        &self,
+        scope: &GcScope<'_>,
+        import_set: &str,
+    ) -> Result<ImportSet, Exception> {
         let scopes = self.get_scope_set();
-        ImportSet::from_str(import_set, scopes)
+        ImportSet::from_str(scope, import_set, scopes)
     }
 }
 
@@ -906,18 +1016,26 @@ impl fmt::Debug for Local {
 #[derive(Clone, Trace)]
 pub struct Global {
     pub(crate) name: Symbol,
-    pub(crate) val: Cell,
+    pub(crate) val: RootedCell,
     pub(crate) mutable: bool,
-    pub(crate) origin: TopLevelEnvironment,
+    /// Identifies the definition, because a cell has no identity without a scope.
+    id: usize,
 }
 
+static NEXT_GLOBAL_ID: AtomicUsize = AtomicUsize::new(0);
+
 impl Global {
-    pub(crate) fn new(name: Symbol, val: Cell, mutable: bool, origin: TopLevelEnvironment) -> Self {
+    pub(crate) fn new<'gc>(
+        scope: &GcScope<'gc>,
+        name: Symbol,
+        val: Cell<'gc>,
+        mutable: bool,
+    ) -> Self {
         Global {
             name,
-            val,
+            val: RootedCell::new(scope, val),
             mutable,
-            origin,
+            id: NEXT_GLOBAL_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -925,15 +1043,15 @@ impl Global {
         self.mutable
     }
 
-    pub fn read(&self) -> Value {
-        self.val.get()
+    pub fn read<'gc>(&self, scope: &GcScope<'gc>) -> Value<'gc> {
+        self.val.read(scope).get()
     }
 
-    pub fn set(&self, new: Value) -> Result<(), Exception> {
+    pub fn set<'gc>(&self, scope: &GcScope<'gc>, new: Value<'gc>) -> Result<(), Exception> {
         if !self.mutable {
             return Err(Exception::error("cannot modify immutable variable"));
         }
-        self.val.set(new);
+        self.val.read(scope).set(scope, new);
         Ok(())
     }
 }
@@ -946,7 +1064,7 @@ impl fmt::Debug for Global {
 
 impl PartialEq for Global {
     fn eq(&self, rhs: &Self) -> bool {
-        Gc::ptr_eq(&self.val.0, &rhs.val.0)
+        self.id == rhs.id
     }
 }
 
@@ -957,8 +1075,7 @@ impl Hash for Global {
     where
         H: Hasher,
     {
-        self.name.hash(state);
-        Gc::as_ptr(&self.val.0).hash(state);
+        self.id.hash(state);
     }
 }
 
@@ -1096,13 +1213,32 @@ fn find_all_matching_bindings(id: &Identifier) -> Vec<(BTreeSet<Scope>, Binding)
 #[cfg(all(test, not(feature = "async")))]
 mod tests {
     use super::*;
-    use crate::ast::ImportSet;
+    use crate::{
+        ast::ImportSet,
+        cps::Value as CpsValue,
+        gc::{assert_rooted, collect_garbage, collect_garbage_outside},
+        proc::BridgePtr,
+        registry::define,
+        value::null_pred,
+    };
+
+    #[derive(Trace, Embeddable)]
+    #[scheme(name = "env-canary", sealed = true, opaque = true)]
+    struct Canary(#[trace(skip)] Arc<()>);
+
+    fn assert_freed(scope: &GcScope<'_>, name: &str, canary: &Arc<()>) {
+        for _ in 0..10 {
+            collect_garbage_outside(scope, &());
+        }
+        assert_eq!(Arc::strong_count(canary), 1, "{name} is not freed");
+    }
 
     #[test]
     fn import_policy_allow() {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
         // ImportPolicy::Allow should permit imports
-        let result = env.eval(ImportPolicy::Allow, "(import (rnrs)) (abs -5)");
+        let result = env.eval(m, ImportPolicy::Allow, "(import (rnrs)) (abs -5)");
         assert!(
             result.is_ok(),
             "ImportPolicy::Allow should permit imports: {result:?}"
@@ -1111,19 +1247,23 @@ mod tests {
 
     #[test]
     fn import_policy_deny_all() {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
         // deny_all should deny all imports
-        let result = env.eval(ImportPolicy::deny_all(), "(import (rnrs))");
+        let result = env.eval(m, ImportPolicy::deny_all(), "(import (rnrs))");
         assert!(result.is_err(), "deny_all should deny all imports");
     }
 
     #[test]
     fn import_policy_allowlist_permits_listed() {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
         // Allow only (rnrs base) via s-expression parsing
-        let allow_list: AllowList = "((rnrs base))".parse().unwrap();
+        let allow_list = m
+            .enter(|scope| AllowList::from_str(scope, "((rnrs base))"))
+            .unwrap();
         let policy = ImportPolicy::allow_only(allow_list);
-        let result = env.eval(policy, "(import (rnrs base)) (abs -5)");
+        let result = env.eval(m, policy, "(import (rnrs base)) (abs -5)");
         assert!(
             result.is_ok(),
             "AllowList should permit listed library: {result:?}"
@@ -1132,21 +1272,27 @@ mod tests {
 
     #[test]
     fn import_policy_allowlist_denies_unlisted() {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
         // Allow only (rnrs base), but try to import (rnrs io simple)
-        let allow_list: AllowList = "((rnrs base))".parse().unwrap();
+        let allow_list = m
+            .enter(|scope| AllowList::from_str(scope, "((rnrs base))"))
+            .unwrap();
         let policy = ImportPolicy::allow_only(allow_list);
-        let result = env.eval(policy, "(import (rnrs io simple))");
+        let result = env.eval(m, policy, "(import (rnrs io simple))");
         assert!(result.is_err(), "AllowList should deny unlisted library");
     }
 
     #[test]
     fn allowlist_from_str_multiple_libs() {
-        let allow_list: AllowList = "((rnrs base) (rnrs io simple))".parse().unwrap();
+        let m = &mut Runtime::handle().mutator();
+        let allow_list = m
+            .enter(|scope| AllowList::from_str(scope, "((rnrs base) (rnrs io simple))"))
+            .unwrap();
         let env = TopLevelEnvironment::new_repl();
         let policy = ImportPolicy::allow_only(allow_list);
         // Both libraries should be permitted
-        let result = env.eval(policy, "(import (rnrs base) (rnrs io simple)) (abs -5)");
+        let result = env.eval(m, policy, "(import (rnrs base) (rnrs io simple)) (abs -5)");
         assert!(
             result.is_ok(),
             "AllowList should permit all listed libraries: {result:?}"
@@ -1155,10 +1301,11 @@ mod tests {
 
     #[test]
     fn allowlist_from_slice() {
+        let m = &mut Runtime::handle().mutator();
         let allow_list = AllowList::from_slice(&[&["rnrs", "base"]]);
         let env = TopLevelEnvironment::new_repl();
         let policy = ImportPolicy::allow_only(allow_list);
-        let result = env.eval(policy, "(import (rnrs base)) (abs -5)");
+        let result = env.eval(m, policy, "(import (rnrs base)) (abs -5)");
         assert!(
             result.is_ok(),
             "AllowList::from_slice should work: {result:?}"
@@ -1167,81 +1314,223 @@ mod tests {
 
     #[test]
     fn allowlist_add_lib() {
+        let m = &mut Runtime::handle().mutator();
         use crate::symbols::Symbol;
 
         let mut allow_list = AllowList::default();
         allow_list.add_lib(vec![Symbol::intern("rnrs"), Symbol::intern("base")]);
         let env = TopLevelEnvironment::new_repl();
         let policy = ImportPolicy::allow_only(allow_list);
-        let result = env.eval(policy, "(import (rnrs base)) (abs -5)");
+        let result = env.eval(m, policy, "(import (rnrs base)) (abs -5)");
         assert!(result.is_ok(), "AllowList::add_lib should work: {result:?}");
     }
 
     #[test]
     fn import_policy_from_bool() {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
 
         // true should permit imports (backward compat)
-        let result = env.eval(true, "(import (rnrs)) (abs -5)");
+        let result = env.eval(m, true, "(import (rnrs)) (abs -5)");
         assert!(result.is_ok(), "true should permit imports: {result:?}");
 
         // false should deny imports (backward compat)
         let env2 = TopLevelEnvironment::new_repl();
-        let result = env2.eval(false, "(import (rnrs))");
+        let result = env2.eval(m, false, "(import (rnrs))");
         assert!(result.is_err(), "false should deny imports");
     }
 
     #[test]
     fn import_set_library_name() {
+        Runtime::handle().mutator().enter(|scope| {
+            let env = TopLevelEnvironment::new_repl();
+
+            // Plain library reference
+            let import_set: ImportSet = env.parse_import_set(scope, "(scheme write)").unwrap();
+            let name: Vec<String> = import_set
+                .library_name()
+                .iter()
+                .map(|s| s.to_str().to_string())
+                .collect();
+            assert_eq!(name, vec!["scheme", "write"]);
+
+            // Wrapped in (only ...)
+            let import_set: ImportSet = env
+                .parse_import_set(scope, "(only (scheme base) define)")
+                .unwrap();
+            let name: Vec<String> = import_set
+                .library_name()
+                .iter()
+                .map(|s| s.to_str().to_string())
+                .collect();
+            assert_eq!(name, vec!["scheme", "base"]);
+
+            // Wrapped in (except ...)
+            let import_set: ImportSet = env
+                .parse_import_set(scope, "(except (scheme write) display)")
+                .unwrap();
+            let name: Vec<String> = import_set
+                .library_name()
+                .iter()
+                .map(|s| s.to_str().to_string())
+                .collect();
+            assert_eq!(name, vec!["scheme", "write"]);
+
+            // Wrapped in (prefix ...)
+            let import_set: ImportSet = env
+                .parse_import_set(scope, "(prefix (scheme base) s:)")
+                .unwrap();
+            let name: Vec<String> = import_set
+                .library_name()
+                .iter()
+                .map(|s| s.to_str().to_string())
+                .collect();
+            assert_eq!(name, vec!["scheme", "base"]);
+
+            // Wrapped in (rename ...)
+            let import_set: ImportSet = env
+                .parse_import_set(scope, "(rename (scheme write) (display show))")
+                .unwrap();
+            let name: Vec<String> = import_set
+                .library_name()
+                .iter()
+                .map(|s| s.to_str().to_string())
+                .collect();
+            assert_eq!(name, vec!["scheme", "write"]);
+        })
+    }
+
+    /// The result of `code` is alive after its handle is gone.
+    fn assert_result_rooted(m: &mut Mutator, env: &TopLevelEnvironment, name: &str, code: &str) {
+        let result = env.eval(m, ImportPolicy::Allow, code).unwrap().remove(0);
+        m.enter(|scope| {
+            let value = result.read(scope);
+            drop(result);
+            assert_rooted(scope, name, value);
+        })
+    }
+
+    #[test]
+    fn environment_and_runtime_values_are_roots() {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
 
-        // Plain library reference
-        let import_set: ImportSet = env.parse_import_set("(scheme write)").unwrap();
-        let name: Vec<String> = import_set
-            .library_name()
-            .iter()
-            .map(|s| s.to_str().to_string())
-            .collect();
-        assert_eq!(name, vec!["scheme", "write"]);
+        m.enter(|scope| {
+            let name = Symbol::intern("rooted");
+            let cell = env
+                .def_var(scope, Binding::new(), name, Value::new(scope, 1))
+                .val
+                .read(scope);
+            assert_rooted(scope, "the cell of a global", cell.into_value());
+        });
 
-        // Wrapped in (only ...)
-        let import_set: ImportSet = env.parse_import_set("(only (scheme base) define)").unwrap();
-        let name: Vec<String> = import_set
-            .library_name()
-            .iter()
-            .map(|s| s.to_str().to_string())
-            .collect();
-        assert_eq!(name, vec!["scheme", "base"]);
+        let keyword = Binding::new();
+        m.enter(|scope| {
+            let transformer = Procedure::new(scope, [], null_pred as BridgePtr);
+            env.def_keyword(scope, keyword, transformer);
+        });
+        let handle = env.lookup_keyword(m, keyword).unwrap().unwrap();
+        m.enter(|scope| {
+            let transformer = handle.read(scope);
+            drop(handle);
+            assert_rooted(scope, "a macro transformer", transformer);
+        });
 
-        // Wrapped in (except ...)
-        let import_set: ImportSet = env
-            .parse_import_set("(except (scheme write) display)")
-            .unwrap();
-        let name: Vec<String> = import_set
-            .library_name()
-            .iter()
-            .map(|s| s.to_str().to_string())
-            .collect();
-        assert_eq!(name, vec!["scheme", "write"]);
+        env.import(m, "(rnrs)").unwrap();
+        env.import(m, "(srfi :88)").unwrap();
+        assert_result_rooted(m, &env, "a constant", "'(1 2 3)");
+        assert_result_rooted(m, &env, "a keyword", "(string->keyword \"rooted\")");
+        let rtd = "(make-record-type-descriptor 'point #f 'point-uid #f #f '#())";
+        assert_result_rooted(m, &env, "a nongenerative rtd", rtd);
+        let car = Identifier::from_symbol(Symbol::intern("car"), env.scope());
+        let car = env.lookup_var(m, car.resolve().unwrap()).unwrap().unwrap();
+        m.enter(|scope| {
+            let cell = car.val.read(scope);
+            drop(car);
+            assert_rooted(scope, "the cell of a Rust procedure", cell.into_value());
 
-        // Wrapped in (prefix ...)
-        let import_set: ImportSet = env.parse_import_set("(prefix (scheme base) s:)").unwrap();
-        let name: Vec<String> = import_set
-            .library_name()
-            .iter()
-            .map(|s| s.to_str().to_string())
-            .collect();
-        assert_eq!(name, vec!["scheme", "base"]);
+            let global = Global::new(
+                scope,
+                Symbol::intern("pooled"),
+                Cell::new(scope, Value::new(scope, 1)),
+                true,
+            );
+            Runtime::handle().0.pool_global(scope, &global);
+            let cell = global.val.read(scope);
+            drop(global);
+            assert_rooted(scope, "the cell of a pooled global", cell.into_value());
+        });
 
-        // Wrapped in (rename ...)
-        let import_set: ImportSet = env
-            .parse_import_set("(rename (scheme write) (display show))")
-            .unwrap();
-        let name: Vec<String> = import_set
-            .library_name()
-            .iter()
-            .map(|s| s.to_str().to_string())
-            .collect();
-        assert_eq!(name, vec!["scheme", "write"]);
+        let code = "(library (tests body-root) (export s) (import (rnrs))
+                      (define s \"in a library\"))";
+        Runtime::handle().def_lib(m, code).unwrap();
+        env.import(m, "(tests body-root)").unwrap();
+
+        let name = ["tests", "body-root"].map(Symbol::intern);
+        let lib = Runtime::handle().0.registry.0.read().libs[&name[..]].clone();
+        let LibraryState::Unexpanded(body) = &*lib.0.state.lock() else {
+            panic!("the library is expanded");
+        };
+        m.enter(|scope| assert_rooted(scope, "the body of a library", body.read(scope)));
+
+        m.enter(|scope| {
+            let quoted = Value::new(scope, vec![Value::new(scope, 1)]);
+            let _constant = CpsValue::constant(scope, quoted);
+            assert_rooted(scope, "a constant of the compiler", quoted);
+
+            let cell = Cell::new(scope, Value::new(scope, 1));
+            let _global = Global::new(scope, Symbol::intern("compiled"), cell.clone(), true);
+            assert_rooted(scope, "the cell of a global", cell.into_value());
+
+            let contour =
+                Environment::Top(TopLevelEnvironment::new_repl()).new_lexical_contour(Scope::new());
+            let transformer = Procedure::new(scope, [], null_pred as BridgePtr);
+            contour.def_keyword(scope, Binding::new(), transformer.clone());
+            assert_rooted(scope, "a local macro", transformer);
+        });
+    }
+
+    #[test]
+    fn values_in_a_library_survive_a_collection() {
+        let m = &mut Runtime::handle().mutator();
+        let env = TopLevelEnvironment::new_repl();
+        let code = "(library (tests survives) (export s m) (import (rnrs))
+                      (define s (string-append \"a \" \"global\"))
+                      (define-syntax m (lambda (x) \"a macro\")))";
+        Runtime::handle().def_lib(m, code).unwrap();
+        let mut eval = |code| {
+            for _ in 0..3 {
+                collect_garbage();
+            }
+            let result = env.eval(m, ImportPolicy::Allow, code).unwrap().remove(0);
+            m.enter(|scope| result.read(scope).to_string())
+        };
+        eval("(import (rnrs) (tests survives)) 0");
+        for _ in 0..2 {
+            assert_eq!(eval("(list s (m))"), "(a global a macro)");
+        }
+    }
+
+    static LOCAL_MACRO: LazyLock<Arc<()>> = LazyLock::new(Arc::default);
+
+    #[define(name = "make-canary", lib = "(tests env)")]
+    fn make_canary() -> Canary {
+        Canary(LOCAL_MACRO.clone())
+    }
+
+    #[test]
+    fn a_local_macro_and_its_environment_are_freed_after_use() {
+        let m = &mut Runtime::handle().mutator();
+        let env = TopLevelEnvironment::new_repl();
+        let code = "(import (rnrs) (tests env))
+                    (let-syntax ((m (let ((canary (make-canary)))
+                                      (lambda (x) (if canary #'1 #'2)))))
+                      (let-syntax ((n (lambda (x) #'(m))))
+                        (n)))";
+        let result = env.eval(m, ImportPolicy::Allow, code).unwrap();
+        m.enter(|scope| {
+            assert_eq!(i64::try_from(result[0].read(scope)).unwrap(), 1);
+            assert_freed(scope, "a local macro", &LOCAL_MACRO);
+        })
     }
 }

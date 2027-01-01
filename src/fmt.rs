@@ -3,9 +3,11 @@ use std::fmt::{self, Write};
 use indexmap::{IndexMap, IndexSet};
 
 use crate::{
+    gc::{GcScope, with_any_scope},
     symbols::Symbol,
+    syntax::SyntaxKind,
     value::{UnpackedValue, Value, ValueType},
-    vectors::VectorInner,
+    vectors::VecInner,
 };
 
 #[derive(Copy, Clone, Debug)]
@@ -14,26 +16,41 @@ pub enum Mode {
     Write,
 }
 
-pub struct Formatter<'a> {
+pub struct Formatter<'gc, 'a> {
+    scope: GcScope<'gc>,
     f: &'a mut (dyn Write + 'a),
-    labels: IndexMap<Value, bool>,
+    labels: IndexMap<Value<'gc>, bool>,
     mode: Mode,
     // TODO: depth
 }
 
-impl<'a> Formatter<'a> {
-    pub fn new(root: &Value, mode: Mode, f: &'a mut std::fmt::Formatter<'_>) -> Self {
+impl<'gc, 'a> Formatter<'gc, 'a> {
+    pub fn new(
+        scope: &GcScope<'gc>,
+        root: &Value<'gc>,
+        mode: Mode,
+        f: &'a mut std::fmt::Formatter<'_>,
+    ) -> Self {
         let mut circular_values = IndexSet::default();
-        determine_circularity(root, &mut IndexSet::default(), &mut circular_values);
+        determine_circularity(scope, root, &mut IndexSet::default(), &mut circular_values);
         let labels = circular_values.into_iter().map(|k| (k, false)).collect();
-        Self { mode, labels, f }
+        Self {
+            scope: scope.clone(),
+            mode,
+            labels,
+            f,
+        }
+    }
+
+    pub fn scope(&self) -> GcScope<'gc> {
+        self.scope.clone()
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
-    pub fn fmt_list(&mut self, car: &Value, cdr: &Value) -> fmt::Result {
+    pub fn fmt_list(&mut self, car: &Value<'gc>, cdr: &Value<'gc>) -> fmt::Result {
         match cdr.type_of() {
             ValueType::Pair | ValueType::Null => (),
             _ => {
@@ -49,7 +66,7 @@ impl<'a> Formatter<'a> {
 
         write!(self.f, "(")?;
         self.fmt_value(car)?;
-        let mut stack = vec![cdr.clone()];
+        let mut stack = vec![*cdr];
 
         while let Some(head) = stack.pop() {
             if let Some((idx, _, seen)) = self.labels.get_full_mut(&head) {
@@ -86,14 +103,18 @@ impl<'a> Formatter<'a> {
         write!(self.f, ")")
     }
 
-    pub fn fmt_record<'b>(&'b mut self, name: Symbol) -> FmtRecord<'b, 'a> {
+    pub fn fmt_record<'b>(&'b mut self, name: Symbol) -> FmtRecord<'gc, 'b, 'a> {
         FmtRecord {
             name: Some(name),
             f: self,
         }
     }
 
-    pub fn fmt_value(&mut self, value: &Value) -> fmt::Result {
+    pub(crate) fn fmt_with_label(
+        &mut self,
+        value: &Value<'gc>,
+        f: impl FnOnce(&mut Self) -> fmt::Result,
+    ) -> fmt::Result {
         if let Some((idx, _, seen)) = self.labels.get_full_mut(value) {
             if *seen {
                 write!(self.f, "#{idx}#")?;
@@ -103,14 +124,17 @@ impl<'a> Formatter<'a> {
                 *seen = true;
             }
         }
-
-        match self.mode {
-            Mode::Display => self.display_value(value),
-            Mode::Write => self.write_value(value),
-        }
+        f(self)
     }
 
-    fn display_value(&mut self, value: &Value) -> fmt::Result {
+    pub fn fmt_value(&mut self, value: &Value<'gc>) -> fmt::Result {
+        self.fmt_with_label(value, |this| match this.mode {
+            Mode::Display => this.display_value(value),
+            Mode::Write => this.write_value(value),
+        })
+    }
+
+    fn display_value(&mut self, value: &Value<'gc>) -> fmt::Result {
         match &*value.unpacked_ref() {
             UnpackedValue::Undefined => write!(self.f, "<undefined>"),
             UnpackedValue::Null => write!(self.f, "()"),
@@ -130,7 +154,7 @@ impl<'a> Formatter<'a> {
         }
     }
 
-    fn write_value(&mut self, value: &Value) -> fmt::Result {
+    fn write_value(&mut self, value: &Value<'gc>) -> fmt::Result {
         match &*value.unpacked_ref() {
             UnpackedValue::Undefined => write!(self.f, "<undefined>"),
             UnpackedValue::Null => write!(self.f, "()"),
@@ -155,7 +179,7 @@ impl<'a> Formatter<'a> {
     }
 }
 
-impl Write for Formatter<'_> {
+impl<'gc> Write for Formatter<'gc, '_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.f.write_str(s)
     }
@@ -169,13 +193,13 @@ impl Write for Formatter<'_> {
     }
 }
 
-pub struct FmtRecord<'a, 'b> {
+pub struct FmtRecord<'gc, 'a, 'b> {
     name: Option<Symbol>,
-    f: &'a mut Formatter<'b>,
+    f: &'a mut Formatter<'gc, 'b>,
 }
 
-impl FmtRecord<'_, '_> {
-    pub fn entry(&mut self, name: Symbol, value: &Value) -> fmt::Result {
+impl<'gc> FmtRecord<'gc, '_, '_> {
+    pub fn entry(&mut self, name: Symbol, value: &Value<'gc>) -> fmt::Result {
         if let Some(record_name) = self.name.take() {
             write!(self.f, "#<{record_name}")?;
         }
@@ -194,33 +218,51 @@ impl FmtRecord<'_, '_> {
 
 /// Determines which children of the given list are circular, i.e. have children
 /// that refer to back to them. This is just a depth-first search.
-fn determine_circularity(
-    curr: &Value,
-    visited: &mut IndexSet<Value>,
-    circular: &mut IndexSet<Value>,
+fn determine_circularity<'gc>(
+    scope: &GcScope<'gc>,
+    curr: &Value<'gc>,
+    visited: &mut IndexSet<Value<'gc>>,
+    circular: &mut IndexSet<Value<'gc>>,
 ) {
     if visited.contains(curr) {
-        circular.insert(curr.clone());
+        circular.insert(*curr);
         return;
     }
 
-    visited.insert(curr.clone());
+    visited.insert(*curr);
 
-    match curr.clone().unpack() {
+    match (*curr).unpack() {
         UnpackedValue::Pair(pair) => {
             let (car, cdr) = pair.into();
-            determine_circularity(&car, visited, circular);
-            determine_circularity(&cdr, visited, circular);
+            determine_circularity(scope, &car, visited, circular);
+            determine_circularity(scope, &cdr, visited, circular);
         }
-        UnpackedValue::Record(rec) if let Some(vec) = rec.cast::<VectorInner<Value>>() => {
-            let vec_read = vec.vec.read();
-            for item in vec_read.iter() {
-                determine_circularity(item, visited, circular);
+        UnpackedValue::Record(rec) if let Some(vec) = rec.cast::<VecInner>() => {
+            for item in vec.vec.iter() {
+                determine_circularity(scope, &item.get(), visited, circular);
+            }
+        }
+        UnpackedValue::Record(rec) if let Some(syn) = rec.cast::<SyntaxKind<'static>>() => {
+            match syn.as_ref() {
+                SyntaxKind::Wrapped { value, .. } => {
+                    determine_circularity(scope, value, visited, circular);
+                }
+                SyntaxKind::List { list, .. } => {
+                    for item in list.iter() {
+                        determine_circularity(scope, &Value::from(item.clone()), visited, circular);
+                    }
+                }
+                SyntaxKind::Vector { vector, .. } => {
+                    for item in vector.iter() {
+                        determine_circularity(scope, &Value::from(item.clone()), visited, circular);
+                    }
+                }
+                SyntaxKind::Identifier { .. } => (),
             }
         }
         UnpackedValue::Record(rec) => {
-            for (_, value) in rec.iter_all_fields() {
-                determine_circularity(&value, visited, circular);
+            for (_, value) in rec.iter_all_fields(scope) {
+                determine_circularity(scope, &value, visited, circular);
             }
         }
         _ => (),
@@ -229,16 +271,18 @@ fn determine_circularity(
     visited.swap_remove(curr);
 }
 
-impl fmt::Display for Value {
+impl<'gc> fmt::Display for Value<'gc> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut fmt = Formatter::new(self, Mode::Display, f);
-        fmt.fmt_value(self)
+        unsafe {
+            with_any_scope(|scope| Formatter::new(scope, self, Mode::Display, f).fmt_value(self))
+        }
     }
 }
 
-impl fmt::Debug for Value {
+impl<'gc> fmt::Debug for Value<'gc> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut fmt = Formatter::new(self, Mode::Write, f);
-        fmt.fmt_value(self)
+        unsafe {
+            with_any_scope(|scope| Formatter::new(scope, self, Mode::Write, f).fmt_value(self))
+        }
     }
 }

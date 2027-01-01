@@ -1,12 +1,21 @@
 //! Optimization passes that reduce the amount of CPS code, therefore reducing
 //! the amount of Cranelift code that needs to be generated and optimized.
 
+// A `Global` hashes by its id, which does not change.
+#![allow(clippy::mutable_key_type)]
+
 use crate::cps::analysis::Uses;
+use crate::gc::{GcScope, Mutator};
+use crate::num::{
+    Number, add_prim, div_prim, equal_prim, greater_equal_prim, greater_prim, lesser_equal_prim,
+    lesser_prim, mul_prim, sub_prim,
+};
+use crate::value::ValueType;
 
 use super::*;
 
 impl Cps {
-    pub(super) fn reduce(mut self) -> Self {
+    pub(super) fn reduce(mut self, m: &mut Mutator) -> Self {
         let mut uses = Uses::default();
         let mut constants = HashMap::default();
         let mut global_aliases = HashMap::default();
@@ -20,6 +29,7 @@ impl Cps {
                 .beta_reduction(&mut uses, &mut reduced)
                 .eta_reduction(&mut uses, &mut reduced)
                 .propagate_constants(
+                    m,
                     &Scope::default(),
                     &mut constants,
                     &mut global_aliases,
@@ -322,7 +332,8 @@ impl Cps {
     #[stacksafe::stacksafe]
     fn propagate_constants(
         self,
-        scope: &Scope<'_>,
+        m: &mut Mutator,
+        locals: &Scope<'_>,
         constants: &mut HashMap<Local, Value>,
         global_aliases: &mut HashMap<Global, Value>,
         uses: &mut Uses,
@@ -330,29 +341,31 @@ impl Cps {
     ) -> Self {
         let Cps { inst, dest } = self;
 
-        let scope = scope.push([dest]);
+        let locals = locals.push([dest]);
 
         let result = match inst {
             Inst::PrimOp(PrimOp::ReadCell, vals, cexpr)
                 if let [val] = &*vals
                     && let Some(global) = val.to_global()
                     && !global.is_mutable()
-                    && let read_val = global.read()
-                    && !read_val.is_undefined() =>
+                    && let Some(constant) = m.enter(|scope| {
+                        let val = global.read(scope);
+                        (!val.is_undefined()).then(|| Value::constant(scope, val))
+                    }) =>
             {
                 // Reading from a global immutable variable can be
                 // propagated if it has already been set. Remove the
                 // read.
                 *modified = true;
-                constants.insert(dest, Value::from(read_val));
-                cexpr.propagate_constants(&scope, constants, global_aliases, uses, modified)
+                constants.insert(dest, constant);
+                cexpr.propagate_constants(m, &locals, constants, global_aliases, uses, modified)
             }
             Inst::PrimOp(PrimOp::ReadCell, vals, cexpr)
                 if let [val] = &*vals
                     && let Some(global) = val.to_global()
                     && !global.is_mutable()
                     && let Some(alias) = global_aliases.get(&global)
-                    && alias.to_local().is_none_or(|local| scope.contains(&local)) =>
+                    && alias.to_local().is_none_or(|local| locals.contains(&local)) =>
             {
                 let alias = if let Some(local) = alias.to_local()
                     && let Some(constant) = constants.get(&local)
@@ -362,10 +375,10 @@ impl Cps {
                     alias.clone()
                 };
                 *modified = true;
-                // An immutable global variable has an alias that is in scope,
+                // An immutable global variable has an alias that is in locals,
                 // replace the read with the alias
                 constants.insert(dest, alias.clone());
-                cexpr.propagate_constants(&scope, constants, global_aliases, uses, modified)
+                cexpr.propagate_constants(m, &locals, constants, global_aliases, uses, modified)
             }
             Inst::PrimOp(PrimOp::SetCell, vals, cexpr)
                 if let [global, from] = vals.as_slice()
@@ -375,7 +388,7 @@ impl Cps {
                     && !global_aliases.contains_key(&global) =>
             {
                 if matches!(from, Value::Const(_))
-                    || from.to_local().is_some_and(|local| scope.contains(&local))
+                    || from.to_local().is_some_and(|local| locals.contains(&local))
                 {
                     // If we set a global immutable variable to a constant, that
                     // constant can become an alias
@@ -388,7 +401,8 @@ impl Cps {
                         PrimOp::SetCell,
                         vals,
                         Box::new(cexpr.propagate_constants(
-                            &scope,
+                            m,
+                            &locals,
                             constants,
                             global_aliases,
                             uses,
@@ -401,12 +415,13 @@ impl Cps {
             Inst::PrimOp(prim_op, mut vals, cexpr) => {
                 substitute_values(&mut vals, constants);
                 // Attempt to fold the primitive operator
-                if let Some(folded) = prim_op.fold(&vals) {
+                if let Some(folded) = m.enter(|scope| prim_op.fold(scope, &vals)) {
                     constants.insert(dest, folded);
-                    cexpr.propagate_constants(&scope, constants, global_aliases, uses, modified)
+                    cexpr.propagate_constants(m, &locals, constants, global_aliases, uses, modified)
                 } else {
                     let cexpr = cexpr.propagate_constants(
-                        &scope,
+                        m,
+                        &locals,
                         constants,
                         global_aliases,
                         uses,
@@ -419,7 +434,8 @@ impl Cps {
                 // Propagate constants across branches:
                 let mut modified_in_succ = false;
                 let succ = succ.propagate_constants(
-                    &scope,
+                    m,
+                    &locals,
                     constants,
                     global_aliases,
                     uses,
@@ -427,7 +443,8 @@ impl Cps {
                 );
                 let mut modified_in_fail = false;
                 let fail = fail.propagate_constants(
-                    &scope,
+                    m,
+                    &locals,
                     constants,
                     global_aliases,
                     uses,
@@ -437,10 +454,12 @@ impl Cps {
 
                 // Eliminate a branch if the conditional is known:
                 substitute_value(&mut cond, constants);
-                if let Value::Const(cond) = &cond
-                    && !cond.is_undefined()
-                {
-                    if cond.is_true() {
+                let known = m.enter(|scope| {
+                    let cond = cond.to_const(scope)?;
+                    (!cond.is_undefined()).then(|| cond.is_true())
+                });
+                if let Some(cond) = known {
+                    if cond {
                         *modified = true;
                         return succ;
                     } else {
@@ -452,13 +471,14 @@ impl Cps {
                 Cps::with_dest(Inst::If(cond, Box::new(succ), Box::new(fail)), dest)
             }
             Inst::Fix(mut bindings, cexpr) => {
-                let scope = scope.push(bindings.iter().map(|binding| binding.val));
+                let locals = locals.push(bindings.iter().map(|binding| binding.val));
 
                 for LambdaBinding { body, val, .. } in &mut bindings {
                     let mut modified_body_branch = false;
                     body.update_term(|body| {
                         body.propagate_constants(
-                            &scope,
+                            m,
+                            &locals,
                             constants,
                             global_aliases,
                             uses,
@@ -471,8 +491,14 @@ impl Cps {
                     *modified |= modified_body_branch;
                 }
 
-                let cexpr =
-                    cexpr.propagate_constants(&scope, constants, global_aliases, uses, modified);
+                let cexpr = cexpr.propagate_constants(
+                    m,
+                    &locals,
+                    constants,
+                    global_aliases,
+                    uses,
+                    modified,
+                );
 
                 Cps::with_dest(Inst::Fix(bindings, Box::new(cexpr)), dest)
             }
@@ -496,51 +522,58 @@ impl Cps {
 }
 
 impl PrimOp {
-    /// Attempt to fold a primitive operator into a constant value.
-    fn fold(self, vals: &[Value]) -> Option<Value> {
-        use crate::{
-            // lists::{car, cdr, list},
-            num::{add, div, equal, greater, greater_equal, lesser, lesser_equal, mul, sub},
-            proc::{ContBarrier, Procedure},
-            value::{not, null_pred, pair_pred},
-        };
+    fn can_fold(self) -> bool {
+        // TODO: Car, Cdr and List. Need to check if the pair is immutable first
+        matches!(
+            self,
+            Self::IsNull
+                | Self::IsPair
+                | Self::Not
+                | Self::Add
+                | Self::Sub
+                | Self::Mul
+                | Self::Div
+                | Self::Equal
+                | Self::Greater
+                | Self::GreaterEqual
+                | Self::Lesser
+                | Self::LesserEqual
+        )
+    }
 
-        let func_ptr = match self {
-            // TODO: Need to check if the pair is immutable first
-            // Self::Car => car,
-            // Self::Cdr => cdr,
-            // Self::List => list,
-            Self::IsNull => null_pred,
-            Self::IsPair => pair_pred,
-            Self::Add => add,
-            Self::Mul => mul,
-            Self::Sub => sub,
-            Self::Div => div,
-            Self::Equal => equal,
-            Self::Greater => greater,
-            Self::GreaterEqual => greater_equal,
-            Self::Lesser => lesser,
-            Self::LesserEqual => lesser_equal,
-            Self::Not => not,
-            _ => return None,
-        };
+    /// Attempt to fold a primitive operator into a constant value.
+    fn fold(self, scope: &GcScope<'_>, vals: &[Value]) -> Option<Value> {
+        if !self.can_fold() {
+            return None;
+        }
 
         let args = vals
             .iter()
-            .map(|val| val.to_const())
+            .map(|val| val.to_const(scope))
             .collect::<Option<Vec<_>>>()?;
 
-        let proc = Procedure::new([], func_ptr);
+        let boolean = |val: bool| Value::constant(scope, RuntimeValue::immediate_from(val));
+        let number = |val: Number| Value::constant(scope, RuntimeValue::new(scope, val));
 
-        #[cfg(not(feature = "async"))]
-        let result = proc.call(&args, &mut ContBarrier::new());
-        #[cfg(feature = "async")]
-        let result = proc.call_sync(&args, &mut ContBarrier::new());
-
-        result.ok().and_then(|results| {
-            let [result] = results.try_into().ok()?;
-            Some(Value::Const(result))
-        })
+        match (self, args.as_slice()) {
+            (Self::IsNull, [arg]) => Some(boolean(arg.is_null())),
+            (Self::IsPair, [arg]) => Some(boolean(arg.type_of() == ValueType::Pair)),
+            (Self::Not, [arg]) => Some(boolean(!arg.is_true())),
+            (Self::Sub, [first, rest @ ..]) => {
+                sub_prim(first, rest.iter().cloned()).ok().map(number)
+            }
+            (Self::Div, [first, rest @ ..]) => {
+                div_prim(first, rest.iter().cloned()).ok().map(number)
+            }
+            (Self::Add, _) => add_prim(args).ok().map(number),
+            (Self::Mul, _) => mul_prim(args).ok().map(number),
+            (Self::Equal, _) => equal_prim(args).ok().map(boolean),
+            (Self::Greater, _) => greater_prim(args).ok().map(boolean),
+            (Self::GreaterEqual, _) => greater_equal_prim(args).ok().map(boolean),
+            (Self::Lesser, _) => lesser_prim(args).ok().map(boolean),
+            (Self::LesserEqual, _) => lesser_equal_prim(args).ok().map(boolean),
+            _ => None,
+        }
     }
 }
 
@@ -559,6 +592,7 @@ fn substitute(
 mod tests {
     use super::*;
     use crate::env::Local;
+    use crate::{lists::Pair, runtime::Runtime, syntax::Syntax};
 
     #[test]
     fn eta_reduction_preserves_lambdas_that_drop_args() {
@@ -579,7 +613,7 @@ mod tests {
             Box::new(Cps::new(Inst::Halt(Value::from(lambda_val)))),
         ));
 
-        let reduced = cps.reduce();
+        let reduced = cps.reduce(&mut Runtime::handle().mutator());
 
         // The lambda must survive — it should NOT be eta-reduced.
         match &reduced.inst {
@@ -616,7 +650,7 @@ mod tests {
             Box::new(Cps::new(Inst::Halt(Value::from(lambda_val)))),
         ));
 
-        let reduced = cps.reduce();
+        let reduced = cps.reduce(&mut Runtime::handle().mutator());
 
         // The lambda should be eta-reduced: Halt(f)
         match &reduced.inst {
@@ -624,6 +658,50 @@ mod tests {
                 assert_eq!(*val, Value::from(f), "should eta-reduce to f");
             }
             other => panic!("expected Halt(f) after eta-reduction, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_folded_primitive_gives_what_it_gives_at_run_time() {
+        let fold = |op: PrimOp, args: &[&str]| {
+            Runtime::handle().mutator().enter(|scope| {
+                let args = args
+                    .iter()
+                    .map(|arg| {
+                        let arg = Syntax::from_str(scope, arg, None).unwrap();
+                        let arg = Syntax::syntax_to_datum(scope, RuntimeValue::new(scope, arg));
+                        let arg = arg.cast::<Pair>().unwrap().car();
+                        Value::constant(scope, arg)
+                    })
+                    .collect::<Vec<_>>();
+                op.fold(scope, &args)
+                    .map(|val| val.to_const(scope).unwrap().to_string())
+            })
+        };
+        for (op, args, expected) in [
+            (PrimOp::IsNull, &["()"][..], Some("#t")),
+            (PrimOp::IsPair, &["(1)"], Some("#t")),
+            (PrimOp::IsPair, &["()"], Some("#f")),
+            (PrimOp::IsPair, &["()", "()"], None),
+            (PrimOp::Not, &["#f"], Some("#t")),
+            (PrimOp::Not, &["0"], Some("#f")),
+            (PrimOp::Add, &[], Some("0")),
+            (PrimOp::Add, &["1", "2", "3"], Some("6")),
+            (PrimOp::Add, &["1", "#t"], None),
+            (PrimOp::Mul, &["2", "3"], Some("6")),
+            (PrimOp::Sub, &[], None),
+            (PrimOp::Sub, &["5"], Some("-5")),
+            (PrimOp::Sub, &["5", "2", "1"], Some("2")),
+            (PrimOp::Div, &["1", "2"], Some("1/2")),
+            (PrimOp::Div, &["1", "0"], None),
+            (PrimOp::Equal, &["1", "1"], Some("#t")),
+            (PrimOp::Greater, &["1", "2"], Some("#f")),
+            (PrimOp::GreaterEqual, &["2", "2"], Some("#t")),
+            (PrimOp::Lesser, &["1", "2", "3"], Some("#t")),
+            (PrimOp::LesserEqual, &["2", "1"], Some("#f")),
+            (PrimOp::Cons, &["1", "2"], None),
+        ] {
+            assert_eq!(fold(op, args).as_deref(), expected, "{op:?} {args:?}");
         }
     }
 }

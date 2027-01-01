@@ -1,3 +1,4 @@
+use crate::gc::GcScope;
 use crate::{Either, exceptions::Exception, lists, registry::define, value::Value};
 use unicode_categories::UnicodeCategories;
 
@@ -23,15 +24,15 @@ pub fn char_to_integer(ch: char) -> u32 {
 }
 
 #[define(name = "integer->char", lib = "(rnrs base builtins (6))")]
-pub fn integer_to_char(int: usize) -> Value {
+pub fn integer_to_char<'gc>(scope: &GcScope<'gc>, int: usize) -> Value<'gc> {
     if let Ok(int) = <usize as TryInto<u32>>::try_into(int)
         && let Some(ch) = char::from_u32(int)
     {
-        Value::from(ch)
+        Value::immediate_from(ch)
     } else {
         // char->integer returns a number larger than 0x10FFFF if integer is not an unicode scalar
         // TODO: This doesn't make sense, throw an exception
-        Value::from(0x10FFFF + 1)
+        Value::new(scope, 0x10FFFF + 1)
     }
 }
 
@@ -42,7 +43,7 @@ macro_rules! impl_char_operator {
         $cmp_function:ident)),* $(,)?
     ) => {
         $(#[define(name = $bridge_name, lib = "(rnrs base builtins (6))")]
-        pub fn $function_name(req_lhs: Value, req_rhs: Value, #[rest_args] opt_chars: Value) -> Result<bool, Exception> {
+        pub fn $function_name<'gc>(req_lhs: Value<'gc>, req_rhs: Value<'gc>, #[rest_args] opt_chars: Value<'gc>) -> Result<bool, Exception> {
             let mut prev: char = req_lhs.clone().try_into()?;
             for next in [req_rhs.clone()].into_iter().chain(lists::iter(&opt_chars)) {
                 let next: char = next.try_into()?;
@@ -72,7 +73,7 @@ macro_rules! impl_char_ci_operator {
         $cmp_function:ident)),* $(,)?
     ) => {
         $(#[define(name = $bridge_name, lib = "(rnrs base builtins (6))")]
-        pub fn $function_name(req_lhs: Value, req_rhs: Value, #[rest_args] opt_chars: Value) -> Result<bool, Exception> {
+        pub fn $function_name<'gc>(req_lhs: Value<'gc>, req_rhs: Value<'gc>, #[rest_args] opt_chars: Value<'gc>) -> Result<bool, Exception> {
             let foldcase = |ch: Value| -> Result<char, Exception> {
                 let ch: char = ch.try_into()?;
                 Ok(char_switch_case(ch, to_foldcase).left_or(ch))
@@ -117,8 +118,8 @@ impl_char_predicate![
 ];
 
 #[define(name = "digit-value", lib = "(rnrs base builtins (6))")]
-pub fn digit_value(ch: char) -> Value {
-    digit_to_num(ch).map_or_else(|| Value::from(false), Value::from)
+pub fn digit_value(ch: char) -> Option<u32> {
+    digit_to_num(ch)
 }
 
 macro_rules! impl_char_case_converter {

@@ -1,62 +1,275 @@
 //! Garbage collected smart pointers.
 //!
-//! `Gc<T>` is conceptually similar to `Arc<T>`, but garbage collection occurs
-//! concurrently at a fixed cadence or whenever a threshold of memory has been
-//! allocated as opposed to when the type is Dropped.
-//!
-//! `Gc<T>` does not use tracing garbage collection but instead uses a technique
-//! where garbage cycles are detected known as "cycle collection". This is done
-//! in a separate thread and is concurrent to the running program.
-//!
-//! Cycle collection was chosen because it has similar characteristics to `Gc`,
-//! providing all of the semantics Scheme expects and also plays nicely as a
-//! Rust type (no need to root/unroot).
+//! `Gc<T>` is a pointer into the process-wide Immix/LXR heap managed by
+//! `scheme-rs-gc`. Roots and edges are tracked via scopes and write barriers;
+//! unreachable objects and cycles are reclaimed by deferred reference counting
+//! with a stop-the-world backup trace.
 
-pub use scheme_rs_gc::legacy::{HeapAlreadyCreated, HeapObject, init_gc, set_heap_size};
+#[cfg(all(doctest, not(feature = "async")))]
+mod compile_fail;
+mod heap;
+#[cfg(doctest)]
+mod invariant;
+
+pub use heap::{HeapAlreadyCreated, budget, init_gc, set_heap_size, shutdown_gc};
+pub use scheme_rs_gc::{GcScope, HeapObject, Mutator, Trace};
 pub use scheme_rs_macros::Trace;
 
 use std::{
-    any::Any,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    hash::Hash,
-    mem::ManuallyDrop,
-    ops::Deref,
-    path::PathBuf,
-    ptr::{NonNull, drop_in_place},
-    sync::atomic::Ordering,
+    alloc::Layout, any::Any, fmt, hash::Hash, marker::PhantomData, ops::Deref, ptr::NonNull,
+    sync::LazyLock,
 };
 
-use scheme_rs_gc::legacy::{HEADER_SIZE, VTable, collect_garbage as collect_garbage_sync};
-use scheme_rs_macros::{maybe_async, maybe_await};
-#[cfg(feature = "tokio")]
+pub(crate) use heap::{
+    StaticRoot, alloc_init, assert_heap, branded, heap, heap_array, heap_array_with_len,
+    heap_bytes, heap_bytes_with, value_slots, with_rooted,
+};
+use heap::{collect_cycles_sync, collect_garbage_sync};
+#[cfg(test)]
+use scheme_rs_gc::stop_the_world;
+use scheme_rs_gc::{
+    Brand, GcOrTrace, HEADER_SIZE, HeapSlot, Root, RootTable, Roots, SlotValue, VTable,
+    current_scope,
+};
+#[cfg(test)]
+use std::cell::Cell;
+#[cfg(feature = "async")]
 use tokio::task::spawn_blocking;
 
-use crate::{Either, registry::define};
+use crate::{
+    Either,
+    exceptions::Exception,
+    registry::define,
+    runtime::Runtime,
+    value::{IntoValue, Value},
+};
+
+/// A mutable [`Value`] slot stored inside a heap object.
+///
+/// Immutable `Value` fields in a heap object (including an
+/// [`Embeddable`](crate::records::Embeddable)) are traced directly through
+/// [`Trace`] when the object is allocated and freed. Any `Value` that can
+/// change after publication must live in a `ValueSlot` (or
+/// [`Cell`](crate::value::Cell)) so writes go through the LXR barrier; `Trace`
+/// enforces this by refusing interior-mutability wrappers like `Mutex` or
+/// `RefCell`.
+///
+/// Write with [`set`](HeapSlot::set) or [`replace`](HeapSlot::replace), and
+/// read with [`get`](HeapSlot::get). Create with [`new`](HeapSlot::new), which
+/// is `unsafe` because the slot must live inside an unpublished heap object
+/// before its first write and stay there.
+pub type ValueSlot<'gc> = HeapSlot<Value<'gc>>;
+
+/// Runs `f` in the scope of this thread, or in a new one. Only for `Debug` and
+/// `Display`, which cannot take a scope. A new scope waits for a stop as
+/// [`Mutator::enter`] does.
+///
+/// # Safety
+///
+/// The caller has values of `'gc` that are live, or `f` lets no value out.
+///
+/// The scope is of the main heap, and `'gc` must be too.
+///
+/// # Panics
+///
+/// If the thread is in a scope of another heap.
+pub(crate) unsafe fn with_any_scope<'gc, R>(f: impl FnOnce(&GcScope<'gc>) -> R) -> R {
+    let scope = || unsafe { current_scope() };
+    match scope() {
+        Some(scope) => {
+            assert_heap(&scope);
+            f(&scope)
+        }
+        // The runtime, because `f` can use it, and it cannot start in a scope.
+        None => Runtime::handle().mutator().enter(|_| f(&scope().unwrap())),
+    }
+}
+
+/// The value of a handle. Only [`RootedValue`] reads it.
+#[derive(Copy, Clone)]
+pub(crate) struct Unbranded(Value<'static>);
+
+unsafe impl SlotValue<'static> for Unbranded {
+    #[inline]
+    fn to_raw(self) -> *mut () {
+        self.0.to_raw()
+    }
+
+    #[inline]
+    unsafe fn from_raw(raw: *mut ()) -> Self {
+        Self(unsafe { Value::from_raw(raw) })
+    }
+
+    #[inline]
+    fn object_of_raw(raw: *mut ()) -> Option<HeapObject> {
+        Value::object_of_raw(raw)
+    }
+}
+
+pub(crate) static ROOTS: LazyLock<RootTable<Unbranded>> = LazyLock::new(RootTable::new);
+
+/// A [`Value`] held from Rust outside the heap, kept alive as a root. Made by
+/// [`Value::root`].
+#[derive(Clone, Trace)]
+pub struct RootedValue(Root<'static, Unbranded>);
+
+impl RootedValue {
+    pub(crate) fn new<'gc>(scope: &GcScope<'gc>, value: Value<'gc>) -> Self {
+        assert_heap(scope);
+        #[cfg(test)]
+        ROOTS_MADE.set(ROOTS_MADE.get() + 1);
+        let value = unsafe { Value::from_raw(Value::into_raw(value)) };
+        Self(ROOTS.root(scope, Unbranded(value)))
+    }
+
+    /// # Panics
+    ///
+    /// If the scope is of another heap: such a scope does not hold off a pause of
+    /// the heap of the value.
+    pub fn read<'gc>(&self, scope: &GcScope<'gc>) -> Value<'gc> {
+        assert_heap(scope);
+        unsafe { Value::from_raw(Value::into_raw(self.0.read(scope).0)) }
+    }
+}
+
+impl PartialEq for RootedValue {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe { with_any_scope(|scope| self.read(scope) == other.read(scope)) }
+    }
+}
+
+impl fmt::Debug for RootedValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        unsafe { with_any_scope(|scope| self.read(scope).fmt(f)) }
+    }
+}
+
+/// A type whose values a [`Rooted`] can hold.
+///
+/// ```
+/// # use scheme_rs::{gc::{RootedType, Rooted}, strings::SchemeString};
+/// struct Text;
+///
+/// impl RootedType for Text {
+///     type Scoped<'gc> = SchemeString<'gc>;
+/// }
+///
+/// type RootedText = Rooted<Text>;
+/// ```
+pub trait RootedType: 'static {
+    type Scoped<'gc>: TryFrom<Value<'gc>, Error = Exception> + Into<Value<'gc>>;
+}
+
+/// A [`RootedValue`] whose value has the type that `T` names, for example
+/// [`RootedProcedure`](crate::proc::RootedProcedure).
+pub struct Rooted<T>(RootedValue, PhantomData<fn() -> T>);
+
+impl<T: RootedType> Rooted<T> {
+    pub fn new<'gc>(scope: &GcScope<'gc>, value: T::Scoped<'gc>) -> Self {
+        Self(value.into().root(scope), PhantomData)
+    }
+
+    pub fn read<'gc>(&self, scope: &GcScope<'gc>) -> T::Scoped<'gc> {
+        self.0.read(scope).try_into().unwrap()
+    }
+}
+
+impl<T: RootedType> TryFrom<RootedValue> for Rooted<T> {
+    type Error = Exception;
+
+    fn try_from(handle: RootedValue) -> Result<Self, Exception> {
+        let unwrapped: Option<Self> = unsafe {
+            with_any_scope(|scope| -> Result<_, Exception> {
+                let raw = handle.read(scope);
+                let typed = T::Scoped::try_from(raw)?;
+
+                if raw.tag() == crate::value::Tag::Cell {
+                    Ok(Some(Self::new(scope, typed)))
+                } else {
+                    Ok(None)
+                }
+            })
+        }?;
+
+        Ok(unwrapped.unwrap_or(Self(handle, PhantomData)))
+    }
+}
+
+impl<T> Clone for Rooted<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), PhantomData)
+    }
+}
+
+impl<T> fmt::Debug for Rooted<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<'gc> IntoValue<'gc> for RootedValue {
+    fn into_value(self, scope: &GcScope<'gc>) -> Value<'gc> {
+        self.read(scope)
+    }
+}
+
+impl<'gc, T: RootedType> IntoValue<'gc> for Rooted<T> {
+    fn into_value(self, scope: &GcScope<'gc>) -> Value<'gc> {
+        self.0.read(scope)
+    }
+}
+
+/// A type that a bridge with a `&mut Mutator` can have as an argument: a handle,
+/// or a plain Rust type.
+pub trait Unscoped: Sized {
+    fn from_value<'gc>(scope: &GcScope<'gc>, value: Value<'gc>) -> Result<Self, Exception>;
+}
+
+impl Unscoped for RootedValue {
+    fn from_value<'gc>(scope: &GcScope<'gc>, value: Value<'gc>) -> Result<Self, Exception> {
+        Ok(value.root(scope))
+    }
+}
+
+impl<T: RootedType> Unscoped for Rooted<T> {
+    fn from_value<'gc>(scope: &GcScope<'gc>, value: Value<'gc>) -> Result<Self, Exception> {
+        Ok(Self::new(scope, value.try_into()?))
+    }
+}
+
+impl<T> Unscoped for T
+where
+    T: for<'gc> TryFrom<Value<'gc>, Error: Into<Exception>>,
+{
+    fn from_value<'gc>(_: &GcScope<'gc>, value: Value<'gc>) -> Result<Self, Exception> {
+        value.try_into().map_err(Into::into)
+    }
+}
+
+pub(crate) fn root_values<'gc>(scope: &GcScope<'gc>, values: Vec<Value<'gc>>) -> Vec<RootedValue> {
+    values.into_iter().map(|value| value.root(scope)).collect()
+}
 
 /// A heap allocated garbage collected smart pointer. Gc requires that `T`
 /// implements the [`Trace`] trait to properly track references.
 #[repr(transparent)]
-pub struct Gc<T: ?Sized> {
+pub struct Gc<'gc, T: ?Sized> {
     pub(crate) ptr: NonNull<T>,
+    brand: Brand<'gc>,
 }
 
 #[allow(private_bounds)]
-impl<T: Send + GcOrTrace + 'static> Gc<T> {
+impl<'gc, T: Send + GcOrTrace> Gc<'gc, T> {
     /// Allocate a new object on the heap and track it.
-    pub fn new(data: T) -> Gc<T> {
-        let new_gc = Self::rooted(data);
-        unsafe {
-            unroot(&new_gc);
-        }
-        new_gc
-    }
-
-    /// Allocate a new object and do not track it. The object will only become
-    /// tracked when it is called with `unroot`.
-    pub(crate) fn rooted(data: T) -> Gc<T> {
-        Gc {
-            ptr: HeapObject::alloc(data),
-        }
+    #[inline]
+    pub fn new(scope: &GcScope<'gc>, data: T) -> Gc<'gc, T> {
+        let ptr = unsafe {
+            alloc_init(scope, Layout::new::<T>(), Self::VTABLE, |raw| {
+                raw.cast::<T>().write(data);
+            })
+            .cast::<T>()
+        };
+        Self::from_ptr(ptr, PhantomData)
     }
 
     /// Allocate a new, zeroed `T` in place.
@@ -64,40 +277,40 @@ impl<T: Send + GcOrTrace + 'static> Gc<T> {
     /// # Safety
     ///
     /// `T` must be valid with a zeroed bit pattern
-    pub(crate) unsafe fn new_zeroed() -> Gc<T> {
-        let gc = Gc {
-            ptr: unsafe { HeapObject::alloc_zeroed() },
+    #[inline]
+    pub(crate) unsafe fn new_zeroed(scope: &GcScope<'gc>) -> Gc<'gc, T> {
+        let ptr = unsafe {
+            alloc_init(scope, Layout::new::<T>(), Self::VTABLE, |raw| {
+                raw.cast::<T>().write_bytes(0, 1);
+            })
+            .cast::<T>()
         };
-        unsafe { unroot(&gc) };
-        gc
+        Self::from_ptr(ptr, PhantomData)
     }
 }
 
 #[allow(private_bounds)]
-impl<T: GcOrTrace + Send + Sync + 'static> Gc<T> {
+impl<'gc, T: GcOrTrace + Send + Sync + 'static> Gc<'gc, T> {
     /// Convert a `Gc<T>` into a `Gc<dyn Any>`. This is a separate function
     /// since [`CoerceUnsized`](std::ops::CoerceUnsized) is unstable.
-    pub fn into_any(this: Self) -> Gc<dyn Any + Send + Sync> {
-        let this = ManuallyDrop::new(this);
+    pub fn into_any(this: Self) -> Gc<'gc, dyn Any + Send + Sync> {
         let any: NonNull<dyn Any + Send + Sync> = this.ptr;
-        Gc { ptr: any }
+        Gc {
+            ptr: any,
+            brand: this.brand,
+        }
     }
 }
 
 #[allow(private_bounds)]
-impl<T: GcOrTrace> Gc<T> {
-    /// Unroot a rooted Gc object.
-    ///
-    /// # Safety
-    ///
-    /// Calling this function more than once on a rooted Gc object or at all on
-    /// an unrooted Gc object is undefined behavior.
-    pub(crate) unsafe fn unroot(this: &Self) {
-        unsafe { unroot(this) };
+impl<'gc, T: GcOrTrace> Gc<'gc, T> {
+    #[inline]
+    pub(crate) fn object(&self) -> HeapObject {
+        unsafe { HeapObject::from_data(self.ptr) }
     }
 }
 
-impl<T: ?Sized> Gc<T> {
+impl<'gc, T: ?Sized> Gc<'gc, T> {
     /// # Safety
     ///
     /// This function is not safe and basically useless for anything outside of
@@ -118,39 +331,38 @@ impl<T: ?Sized> Gc<T> {
 
     #[inline]
     pub(crate) fn into_raw(gc: Self) -> *mut T {
-        ManuallyDrop::new(gc).ptr.as_ptr()
-    }
-
-    /// Safety: ptr is allocated by alloc and is directly preceded by a GcHeader
-    pub(crate) unsafe fn increment_reference_count(ptr: *mut T) {
-        debug_assert!(!ptr.is_null());
-        let ptr = unsafe { NonNull::new_unchecked(ptr) };
-        inc_rc(ptr);
+        gc.ptr.as_ptr()
     }
 
     #[inline]
     pub(crate) unsafe fn from_raw(ptr: *mut T) -> Self {
         debug_assert!(!ptr.is_null());
         let ptr = unsafe { NonNull::new_unchecked(ptr) };
-        Self { ptr }
+        Self::from_ptr(ptr, PhantomData)
+    }
+
+    pub(crate) fn from_ptr(ptr: NonNull<T>, brand: Brand<'gc>) -> Self {
+        Self { ptr, brand }
     }
 }
 
-impl Gc<dyn Any + Send + Sync> {
+impl<'gc> Gc<'gc, dyn Any + Send + Sync> {
     /// Attempt to downcase a `Gc<dyn Any>` into `T`, returning Self on
     /// failure.
-    pub fn downcast<T: Any + Send + Sync>(self) -> Result<Gc<T>, Self> {
+    pub fn downcast<T: Any + Send + Sync>(self) -> Result<Gc<'gc, T>, Self> {
         if self.as_ref().is::<T>() {
-            let this = ManuallyDrop::new(self);
-            let ptr = this.ptr.cast::<T>();
-            Ok(Gc { ptr })
+            let ptr = self.ptr.cast::<T>();
+            Ok(Gc {
+                ptr,
+                brand: self.brand,
+            })
         } else {
             Err(self)
         }
     }
 }
 
-impl<T: ?Sized> Deref for Gc<T> {
+impl<'gc, T: ?Sized> Deref for Gc<'gc, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -158,214 +370,73 @@ impl<T: ?Sized> Deref for Gc<T> {
     }
 }
 
-impl<T: ?Sized> AsRef<T> for Gc<T> {
+impl<'gc, T: ?Sized> AsRef<T> for Gc<'gc, T> {
     fn as_ref(&self) -> &T {
         self
     }
 }
 
-impl<T: Send + Trace> From<T> for Gc<T> {
-    fn from(t: T) -> Self {
-        Gc::new(t)
-    }
-}
-
-impl<T: Send + Trace + Default> Default for Gc<T> {
-    fn default() -> Self {
-        Gc::new(T::default())
-    }
-}
-
-impl<T: ?Sized> std::fmt::Display for Gc<T>
+impl<'gc, T: ?Sized> fmt::Display for Gc<'gc, T>
 where
-    T: std::fmt::Display,
+    T: fmt::Display,
 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // self.fmt(fmt)
         self.as_ref().fmt(f)
     }
 }
 
-impl<T: ?Sized> std::fmt::Debug for Gc<T>
+impl<'gc, T: ?Sized> fmt::Debug for Gc<'gc, T>
 where
-    T: std::fmt::Debug,
+    T: fmt::Debug,
 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.as_ref().fmt(f)
     }
 }
 
-impl<T: ?Sized> Clone for Gc<T> {
-    fn clone(&self) -> Gc<T> {
-        inc_rc(self.ptr);
-        Self { ptr: self.ptr }
+impl<'gc, T: ?Sized> Clone for Gc<'gc, T> {
+    fn clone(&self) -> Gc<'gc, T> {
+        *self
     }
 }
 
-impl<T: ?Sized> Drop for Gc<T> {
-    fn drop(&mut self) {
-        dec_rc(self.ptr);
-    }
-}
+impl<'gc, T: ?Sized> Copy for Gc<'gc, T> {}
 
-impl<T: ?Sized + Hash> Hash for Gc<T> {
+impl<'gc, T: ?Sized + Hash> Hash for Gc<'gc, T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.as_ref().hash(state);
     }
 }
 
-impl<T: ?Sized + PartialEq> PartialEq for Gc<T> {
+impl<'gc, T: ?Sized + PartialEq> PartialEq for Gc<'gc, T> {
     fn eq(&self, other: &Self) -> bool {
         self.as_ref() == other.as_ref()
     }
 }
 
-impl<T: ?Sized + Eq> Eq for Gc<T> {}
+impl<'gc, T: ?Sized + Eq> Eq for Gc<'gc, T> {}
 
-unsafe impl<T: ?Sized + Send> Send for Gc<T> {}
-unsafe impl<T: ?Sized + Sync> Sync for Gc<T> {}
+unsafe impl<'gc, T: ?Sized + Send + Sync> Send for Gc<'gc, T> {}
+unsafe impl<'gc, T: ?Sized + Send + Sync> Sync for Gc<'gc, T> {}
 
-unsafe impl<T> arc_swap::RefCnt for Gc<T> {
-    type Base = T;
+impl<T: GcOrTrace> Gc<'_, T> {
+    pub(crate) const VTABLE: &'static VTable = &VTable {
+        needs_finalize: T::needs_finalize_or_skip,
+        visit_children: |this, visitor| unsafe {
+            T::visit_or_recurse(&*(this as *const T), visitor);
+        },
+        finalize: |this| unsafe {
+            T::finalize_or_skip(&mut *(this as *mut T));
+        },
+    };
+}
 
-    fn into_ptr(me: Self) -> *mut T {
-        Gc::into_raw(me)
+unsafe impl<'gc, T: ?Sized> GcOrTrace for Gc<'gc, T> {
+    fn needs_finalize_or_skip() -> bool {
+        false
     }
 
-    fn as_ptr(me: &Self) -> *mut T {
-        Gc::as_ptr(me)
-    }
-
-    unsafe fn from_ptr(ptr: *const Self::Base) -> Self {
-        unsafe { Gc::from_raw(ptr as *mut T) }
-    }
-}
-
-fn inc_rc<T: ?Sized>(ptr: NonNull<T>) {
-    unsafe {
-        HeapObject::from_data(ptr)
-            .rc()
-            .fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-fn dec_rc<T: ?Sized>(ptr: NonNull<T>) {
-    unsafe {
-        HeapObject::from_data(ptr)
-            .rc()
-            .fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-const fn vtable<T: GcOrTrace>() -> &'static VTable {
-    const {
-        &VTable {
-            visit_children: |this, visitor| unsafe {
-                T::visit_or_recurse(&*(this as *const T), visitor);
-            },
-            finalize: |this| unsafe {
-                T::finalize_or_skip(&mut *(this as *mut T));
-            },
-        }
-    }
-}
-
-#[allow(private_bounds)]
-pub(crate) unsafe fn unroot<T: GcOrTrace>(gc: &Gc<T>) {
-    unsafe { scheme_rs_gc::legacy::unroot(HeapObject::from_data(gc.ptr), vtable::<T>()) }
-}
-
-/// A type that can be traced for garbage collection. Types that implement this
-/// trait can be converted into a [`Gc`] for automatic garbage collection.
-///
-/// # Safety
-///
-/// This trait should _not_ be manually implemented! Instead, use the
-/// [`Trace`](scheme_rs_macros::Trace) derive macro.
-pub unsafe trait Trace: 'static {
-    /// # Safety
-    ///
-    /// This function may _ONLY_ be called by the garbage collector! Calling this
-    /// function **ANYWHERE ELSE** is a **RACE CONDITION**!
-    ///
-    /// **DO NOT CALL THIS FUNCTION!!**
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject));
-
-    /// # Safety
-    ///
-    /// This function may _ONLY_ be called by the garbage collector! Calling this
-    /// function **ANYWHERE ELSE** is a **RACE CONDITION**!
-    ///
-    /// **DO NOT CALL THIS FUNCTION!!**
-    unsafe fn finalize(&mut self);
-}
-
-macro_rules! impl_empty_trace {
-    ( $( $x:ty ),* ) => {
-        $(
-            unsafe impl Trace for $x {
-                unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {}
-
-                #[allow(dropping_copy_types, dropping_references)]
-                unsafe fn finalize(&mut self) {
-                    unsafe {
-                        drop_in_place(self as *mut Self);
-                    }
-                }
-            }
-        )*
-    }
-}
-
-impl_empty_trace! {
-    (),
-    bool,
-    char,
-    f32,
-    f64,
-    // fn
-    i8,
-    i16,
-    i32,
-    i64,
-    i128,
-    isize,
-    // pointer
-    // reference
-    // slice,
-    // tuple
-    u8,
-    u16,
-    u32,
-    u64,
-    u128,
-    usize,
-    &'static str,
-    String,
-    PathBuf
-}
-
-// Function pointer impls:
-unsafe impl<A, B> Trace for fn(A) -> B
-where
-    A: ?Sized + 'static,
-    B: ?Sized + 'static,
-{
-    unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {}
-
-    unsafe fn finalize(&mut self) {}
-}
-
-/// # Safety
-///
-/// This function is _not_ safe to implement!
-unsafe trait GcOrTrace: 'static {
-    unsafe fn visit_or_recurse(&self, visitor: &mut dyn FnMut(HeapObject));
-
-    unsafe fn finalize_or_skip(&mut self);
-}
-
-unsafe impl<T: ?Sized + 'static> GcOrTrace for Gc<T> {
     unsafe fn visit_or_recurse(&self, visitor: &mut dyn FnMut(HeapObject)) {
         unsafe { visitor(self.as_opaque()) }
     }
@@ -373,320 +444,15 @@ unsafe impl<T: ?Sized + 'static> GcOrTrace for Gc<T> {
     unsafe fn finalize_or_skip(&mut self) {}
 }
 
-unsafe impl<T: Trace + ?Sized> GcOrTrace for T {
-    unsafe fn visit_or_recurse(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            self.visit_children(visitor);
-        }
-    }
-
-    unsafe fn finalize_or_skip(&mut self) {
-        unsafe {
-            self.finalize();
-        }
-    }
-}
-
-unsafe impl<A, B> Trace for (A, B)
-where
-    A: GcOrTrace,
-    B: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            self.0.visit_or_recurse(visitor);
-            self.1.visit_or_recurse(visitor);
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            self.0.finalize_or_skip();
-            self.1.finalize_or_skip();
-        }
-    }
-}
-
-unsafe impl<A, B, C> Trace for (A, B, C)
-where
-    A: GcOrTrace,
-    B: GcOrTrace,
-    C: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            self.0.visit_or_recurse(visitor);
-            self.1.visit_or_recurse(visitor);
-            self.2.visit_or_recurse(visitor);
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            self.0.finalize_or_skip();
-            self.1.finalize_or_skip();
-            self.2.finalize_or_skip();
-        }
-    }
-}
-
-unsafe impl<T, const N: usize> Trace for [T; N]
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            for item in self {
-                item.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            for item in self {
-                item.finalize_or_skip();
-            }
-        }
-    }
-}
-
-unsafe impl<T> Trace for Vec<T>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            for child in self {
-                child.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            for mut child in std::mem::take(self).into_iter().map(ManuallyDrop::new) {
-                child.finalize_or_skip();
-            }
-        }
-    }
-}
-
-unsafe impl<K, S> Trace for HashSet<K, S>
-where
-    K: GcOrTrace,
-    S: Default + 'static,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            for k in self {
-                k.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            for mut k in std::mem::take(self).into_iter().map(ManuallyDrop::new) {
-                k.finalize_or_skip();
-            }
-        }
-    }
-}
-
-unsafe impl<K, V, S> Trace for HashMap<K, V, S>
-where
-    K: GcOrTrace,
-    V: GcOrTrace,
-    S: Default + 'static,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            for (k, v) in self {
-                k.visit_or_recurse(visitor);
-                v.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            for (k, v) in std::mem::take(self) {
-                let mut k = ManuallyDrop::new(k);
-                let mut v = ManuallyDrop::new(v);
-                k.finalize_or_skip();
-                v.finalize_or_skip();
-            }
-        }
-    }
-}
-
-unsafe impl<K> Trace for hashbrown::HashTable<K>
-where
-    K: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            for k in self {
-                k.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            for k in std::mem::take(self) {
-                let mut k = ManuallyDrop::new(k);
-                k.finalize_or_skip();
-            }
-        }
-    }
-}
-
-unsafe impl<K> Trace for indexmap::IndexSet<K>
-where
-    K: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            for k in self {
-                k.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            for mut k in std::mem::take(self).into_iter().map(ManuallyDrop::new) {
-                k.finalize_or_skip();
-            }
-        }
-    }
-}
-
-unsafe impl<K, V> Trace for indexmap::IndexMap<K, V>
-where
-    K: GcOrTrace,
-    V: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            for (k, v) in self {
-                k.visit_or_recurse(visitor);
-                v.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            for (k, v) in std::mem::take(self) {
-                let mut k = ManuallyDrop::new(k);
-                let mut v = ManuallyDrop::new(v);
-                k.finalize_or_skip();
-                v.finalize_or_skip();
-            }
-        }
-    }
-}
-
-unsafe impl<K> Trace for BTreeSet<K>
-where
-    K: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            for k in self {
-                k.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            for mut k in std::mem::take(self).into_iter().map(ManuallyDrop::new) {
-                k.finalize_or_skip();
-            }
-        }
-    }
-}
-
-unsafe impl<K, V> Trace for BTreeMap<K, V>
-where
-    K: GcOrTrace,
-    V: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            for (k, v) in self {
-                k.visit_or_recurse(visitor);
-                v.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            for (k, v) in std::mem::take(self).into_iter() {
-                let mut k = ManuallyDrop::new(k);
-                let mut v = ManuallyDrop::new(v);
-                k.finalize_or_skip();
-                v.finalize_or_skip();
-            }
-        }
-    }
-}
-
-unsafe impl<T> Trace for Option<T>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            if let Some(inner) = self {
-                inner.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            if let Some(inner) = self {
-                inner.finalize_or_skip();
-            }
-        }
-    }
-}
-
-unsafe impl<V, E> Trace for Result<V, E>
-where
-    V: GcOrTrace,
-    E: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            match self {
-                Ok(inner) => inner.visit_or_recurse(visitor),
-                Err(inner) => inner.visit_or_recurse(visitor),
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            match self {
-                Ok(inner) => inner.finalize_or_skip(),
-                Err(inner) => inner.finalize_or_skip(),
-            }
-        }
-    }
-}
-
 unsafe impl<L, R> Trace for Either<L, R>
 where
     L: GcOrTrace,
     R: GcOrTrace,
 {
+    fn needs_finalize() -> bool {
+        L::needs_finalize_or_skip() || R::needs_finalize_or_skip()
+    }
+
     unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
         unsafe {
             match self {
@@ -706,473 +472,450 @@ where
     }
 }
 
-unsafe impl<T> Trace for Box<T>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            self.as_ref().visit_or_recurse(visitor);
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            self.as_mut().finalize_or_skip();
-            drop(Box::from_raw(
-                self.as_mut() as *mut T as *mut ManuallyDrop<T>
-            ));
-        }
-    }
-}
-
-unsafe impl<T> Trace for Box<[T]>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            for child in self.as_ref() {
-                child.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            for child in self.as_mut() {
-                child.finalize_or_skip();
-            }
-            drop(Box::from_raw(
-                self.as_mut() as *mut [T] as *mut ManuallyDrop<[T]>
-            ));
-        }
-    }
-}
-
-unsafe impl<T> Trace for by_address::ByAddress<T>
-where
-    T: ?Sized + GcOrTrace + Deref,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe { self.0.visit_or_recurse(visitor) }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe { self.0.finalize_or_skip() }
-    }
-}
-
-unsafe impl<T> Trace for std::sync::Arc<T>
-where
-    T: ?Sized + 'static,
-{
-    unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {
-        // We cannot visit the children for an Arc, as it may lead to situations
-        // were we incorrectly decrement a child twice.
-        // An Arc wrapping a Gc effectively creates an additional ref count for
-        // that Gc that we cannot access.
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe { drop_in_place(self as *mut Self) }
-    }
-}
-
-unsafe impl<T> Trace for std::sync::Weak<T>
-where
-    T: ?Sized + 'static,
-{
-    unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {
-        // Same reasoning as Arc. If we're not visiting Arcs, we shouldn't visit Weak.
-        // Let it handle its own ref count.
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe { drop_in_place(self as *mut Self) }
-    }
-}
-
-#[cfg(feature = "async")]
-unsafe impl<T> Trace for futures::future::Shared<T>
-where
-    T: std::future::Future + 'static,
-{
-    unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {}
-
-    unsafe fn finalize(&mut self) {
-        unsafe { drop_in_place(self as *mut Self) }
-    }
-}
-
-unsafe impl<T> Trace for std::sync::mpsc::Sender<T>
-where
-    T: 'static,
-{
-    unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {}
-
-    unsafe fn finalize(&mut self) {
-        unsafe { drop_in_place(self as *mut Self) }
-    }
-}
-
-unsafe impl<T> Trace for std::sync::mpsc::SyncSender<T>
-where
-    T: 'static,
-{
-    unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {}
-
-    unsafe fn finalize(&mut self) {
-        unsafe { drop_in_place(self as *mut Self) }
-    }
-}
-
-// We can safely skip recursing in the cases when a mutex is being held, because
-// a held mutex must be a live one.
-
-#[cfg(feature = "tokio")]
-unsafe impl<T> Trace for tokio::sync::Mutex<T>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            if let Ok(lock) = self.try_lock() {
-                lock.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            self.get_mut().finalize_or_skip();
-        }
-    }
-}
-
-unsafe impl<T> Trace for parking_lot::RwLock<T>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            if let Some(read_lock) = self.try_read() {
-                read_lock.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            self.get_mut().finalize_or_skip();
-        }
-    }
-}
-
-#[cfg(feature = "async")]
-unsafe impl<T> Trace for async_lock::RwLock<T>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            if let Some(read_lock) = async_lock::RwLock::try_read(self) {
-                read_lock.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            self.get_mut().finalize_or_skip();
-        }
-    }
-}
-
-#[cfg(feature = "tokio")]
-unsafe impl<T> Trace for tokio::sync::RwLock<T>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            if let Ok(read_lock) = tokio::sync::RwLock::try_read(self) {
-                read_lock.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            self.get_mut().finalize_or_skip();
-        }
-    }
-}
-
-#[cfg(feature = "tokio")]
-unsafe impl<T> Trace for tokio::sync::mpsc::Sender<T>
-where
-    T: 'static,
-{
-    unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {}
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            drop_in_place(self as *mut Self);
-        }
-    }
-}
-
-unsafe impl<T> Trace for std::sync::Mutex<T>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            if let Ok(lock) = self.try_lock() {
-                lock.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            self.get_mut().unwrap().finalize_or_skip();
-        }
-    }
-}
-
-unsafe impl<T> Trace for parking_lot::Mutex<T>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        unsafe {
-            if let Some(lock) = self.try_lock() {
-                lock.visit_or_recurse(visitor);
-            }
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        unsafe {
-            self.get_mut().finalize_or_skip();
-        }
-    }
-}
-
-unsafe impl<T> Trace for std::sync::OnceLock<T>
-where
-    T: GcOrTrace,
-{
-    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
-        if let Some(val) = self.get() {
-            unsafe { val.visit_or_recurse(visitor) };
-        }
-    }
-
-    unsafe fn finalize(&mut self) {
-        if let Some(val) = self.get_mut() {
-            unsafe { val.finalize_or_skip() };
-        }
-    }
-}
-
 #[define(name = "gc-header-size", lib = "(runtime (1))")]
 pub fn gc_header_size() -> usize {
     HEADER_SIZE
 }
 
 /// Force a garbage collection pause.
+///
+/// Do not call this with a lock that a thread waits for in a scope: the pause waits
+/// for that scope.
+///
+/// # Panics
+///
+/// If the thread is in a scope, or if no collector runs: see [`init_gc`].
 #[cfg(not(feature = "async"))]
 pub fn collect_garbage() {
     collect_garbage_sync();
 }
 
-#[cfg(feature = "tokio")]
+/// Force a garbage collection pause.
+///
+/// Do not call this with a lock that a thread waits for in a scope: the pause waits
+/// for that scope.
+///
+/// # Panics
+///
+/// If the thread is in a scope, or if no collector runs: see [`init_gc`].
+#[cfg(feature = "async")]
 pub async fn collect_garbage() {
     spawn_blocking(collect_garbage_sync).await.unwrap();
 }
 
-#[maybe_async]
 #[define(name = "collect-garbage", lib = "(runtime (1))")]
-pub fn collect_garbage_bridge() {
-    maybe_await!(collect_garbage());
+pub fn collect_garbage_bridge(_: &mut Mutator) {
+    collect_garbage_sync();
+}
+
+/// Force a full garbage collection pause that also reclaims cycles and repairs
+/// saturated reference counts.
+///
+/// Do not call this with a lock that a thread waits for in a scope: the pause waits
+/// for that scope.
+///
+/// # Panics
+///
+/// If the thread is in a scope, or if no collector runs: see [`init_gc`].
+#[cfg(not(feature = "async"))]
+pub fn collect_cycles() {
+    collect_cycles_sync();
+}
+
+/// Force a full garbage collection pause that also reclaims cycles and repairs
+/// saturated reference counts.
+///
+/// Do not call this with a lock that a thread waits for in a scope: the pause waits
+/// for that scope.
+///
+/// # Panics
+///
+/// If the thread is in a scope, or if no collector runs: see [`init_gc`].
+#[cfg(feature = "async")]
+pub async fn collect_cycles() {
+    spawn_blocking(collect_cycles_sync).await.unwrap();
+}
+
+#[define(name = "collect-cycles", lib = "(runtime (1))")]
+pub fn collect_cycles_bridge(_: &mut Mutator) {
+    collect_cycles_sync();
+}
+
+/// `roots` are the values that the caller uses after the call.
+#[cfg(all(test, not(feature = "async")))]
+pub(crate) fn collect_garbage_outside(scope: &GcScope<'_>, roots: &dyn Trace) {
+    unsafe { scope.outside(roots, |_| collect_garbage_sync()) }
+}
+
+/// `roots` are the values that the caller uses after the call.
+#[cfg(all(test, not(feature = "async")))]
+pub(crate) fn collect_cycles_outside(scope: &GcScope<'_>, roots: &dyn Trace) {
+    unsafe { scope.outside(roots, |_| collect_cycles_sync()) }
+}
+
+#[doc(hidden)]
+pub fn register_roots(roots: &'static dyn Roots) {
+    heap().register_roots(roots);
+}
+
+/// The collector drops a skipped field after its borrow ends.
+///
+/// ```compile_fail
+/// #[derive(scheme_rs::gc::Trace)]
+/// struct Borrows<'a>(#[trace(skip)] &'a String);
+/// ```
+///
+/// ```
+/// #[derive(scheme_rs::gc::Trace)]
+/// struct Owns(#[trace(skip)] String);
+/// ```
+#[cfg(doctest)]
+struct SkippedFieldsBorrowNothing;
+
+/// A write through a lock has no barrier, and a pause cannot see through a held
+/// lock. So a lock is not `Trace`: a value that changes is in a [`ValueSlot`].
+///
+/// ```compile_fail,E0277
+/// # use {scheme_rs::{gc::Trace, value::Value}, std::sync::Mutex};
+/// #[derive(Trace)]
+/// struct Locked<'gc>(Mutex<Value<'gc>>);
+/// ```
+///
+/// ```compile_fail
+/// # use {scheme_rs::{gc::Trace, value::Value}, std::sync::Mutex};
+/// #[derive(Trace)]
+/// struct Skipped<'gc>(#[trace(skip)] Mutex<Value<'gc>>);
+/// ```
+///
+/// ```
+/// # use {scheme_rs::{gc::{ValueSlot, Trace}}, std::sync::Mutex};
+/// #[derive(Trace)]
+/// struct Unlocked<'gc>(ValueSlot<'gc>, #[trace(skip)] Mutex<f64>);
+/// ```
+#[cfg(doctest)]
+struct LocksAreNotTraced;
+
+#[cfg(test)]
+thread_local! {
+    static ROOTS_MADE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many values this thread has rooted.
+#[cfg(all(test, not(feature = "async")))]
+pub(crate) fn roots_made() -> usize {
+    ROOTS_MADE.get()
+}
+
+/// Asserts that a pause finds `value` through a root. A pause can free the other
+/// values of the caller.
+#[cfg(test)]
+pub(crate) fn assert_rooted<'gc>(scope: &GcScope<'gc>, name: &str, value: impl Into<Value<'gc>>) {
+    let value = value.into();
+    let object = value.object().unwrap();
+    let mut rooted = false;
+    unsafe {
+        scope.outside(&value, |_| {
+            let _stopped = stop_the_world();
+            heap().for_each_root(&mut |root| rooted |= root == object);
+        });
+    }
+    assert!(rooted, "{name} is not a root");
 }
 
 #[cfg(test)]
 mod test {
-    use super::collect_garbage_sync;
     use crate::gc::*;
-    use parking_lot::{Mutex, RwLock};
-    use std::sync::Arc;
+    use parking_lot::Mutex;
+    use scheme_rs_gc::{Arena, RootedStatic};
+    use std::{
+        iter::{Repeat, repeat},
+        sync::mpsc::channel,
+        thread::{sleep, spawn},
+        time::Duration,
+    };
 
     #[test]
-    fn cycles() {
-        init_gc();
-
-        #[derive(Default, Trace)]
-        struct Cyclic {
-            next: Option<Gc<RwLock<Cyclic>>>,
-            out: Option<Arc<()>>,
-        }
-
-        let out_ptr = Arc::new(());
-
-        let a = Gc::new(RwLock::new(Cyclic::default()));
-        let b = Gc::new(RwLock::new(Cyclic::default()));
-        let c = Gc::new(RwLock::new(Cyclic::default()));
-
-        // a -> b -> c -
-        // ^----------/
-        a.write().next = Some(b.clone());
-        b.write().next = Some(c.clone());
-        b.write().out = Some(out_ptr.clone());
-        c.write().next = Some(a.clone());
-
-        assert_eq!(Arc::strong_count(&out_ptr), 2);
-
-        drop(a);
-        drop(b);
-        drop(c);
-
-        collect_garbage_sync();
-        collect_garbage_sync();
-        collect_garbage_sync();
-
-        assert_eq!(Arc::strong_count(&out_ptr), 1);
+    #[should_panic(expected = "another heap")]
+    fn a_handle_is_not_read_in_a_scope_of_another_heap() {
+        let handle = heap()
+            .mutator()
+            .enter(|scope| Value::immediate_from(1).root(scope));
+        let other = Box::leak(Box::new(Arena::new(1 << 20).unwrap()));
+        other.mutator().enter(|scope| {
+            handle.read(scope);
+        });
     }
 
-    static FINALIZE_ORDER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    #[test]
+    #[should_panic(expected = "already in a GC scope")]
+    fn a_shutdown_in_a_scope_panics() {
+        _ = init_gc();
+        heap().mutator().enter(|_| shutdown_gc());
+    }
 
-    struct Tag(usize);
+    /// Reports 1 item, then 64.
+    struct Grows {
+        items: Repeat<usize>,
+        asked: Cell<bool>,
+    }
 
-    unsafe impl Trace for Tag {
-        unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {}
+    impl Iterator for Grows {
+        type Item = usize;
 
-        unsafe fn finalize(&mut self) {
-            FINALIZE_ORDER.lock().push(self.0);
+        fn next(&mut self) -> Option<usize> {
+            self.items.next()
         }
+    }
+
+    impl ExactSizeIterator for Grows {
+        fn len(&self) -> usize {
+            if self.asked.replace(true) { 64 } else { 1 }
+        }
+    }
+
+    #[test]
+    fn heap_array_reads_the_length_of_its_iterator_once() {
+        let items = Grows {
+            items: repeat(1),
+            asked: Cell::new(false),
+        };
+        heap()
+            .mutator()
+            .enter(|scope| assert_eq!(heap_array(scope, items).len(), 1));
+    }
+
+    unsafe impl StaticRoot for Vec<Gc<'static, i32>> {
+        type Scoped<'gc> = Vec<Gc<'gc, i32>>;
+    }
+
+    #[test]
+    fn a_table_of_roots_is_locked_in_a_scope() {
+        static TABLE: RootedStatic<Vec<Gc<'static, i32>>> =
+            RootedStatic::new(|| Mutex::new(Vec::new()));
+        heap()
+            .mutator()
+            .enter(|scope| with_rooted(scope, &TABLE, Vec::clear));
+
+        let stopped = stop_the_world();
+        let user = spawn(|| {
+            heap()
+                .mutator()
+                .enter(|scope| with_rooted(scope, &TABLE, Vec::clear))
+        });
+        sleep(Duration::from_millis(50));
+        let (done_tx, done) = channel();
+        spawn(move || {
+            TABLE.visit_roots(&mut |_| ());
+            done_tx.send(()).unwrap();
+        });
+        let visited = done.recv_timeout(Duration::from_secs(5));
+        drop(stopped);
+        user.join().unwrap();
+        assert!(visited.is_ok(), "a pause waits for the lock of a table");
+    }
+}
+
+#[cfg(test)]
+mod needs_finalize_tests {
+    use super::*;
+    #[cfg(not(feature = "async"))]
+    use crate::{ast::ImportPolicy, env::TopLevelEnvironment};
+    use crate::{
+        lists::Pair,
+        num::{FloatObject, IntegerObject, SharedObject},
+        proc::RustContinuation,
+        strings::SchemeString,
+        value::Cell as SchemeCell,
+    };
+    use std::sync::Arc;
+
+    fn flag<T: GcOrTrace>() -> bool {
+        (Gc::<T>::VTABLE.needs_finalize)()
     }
 
     #[derive(Trace)]
-    struct TreeNode {
-        tag: Tag,
-        kids: Vec<Gc<RwLock<TreeNode>>>,
+    struct Edges<'gc> {
+        _next: Option<Gc<'gc, Edges<'gc>>>,
+        _value: ValueSlot<'gc>,
+        _record: SchemeString<'gc>,
+        _other: Gc<'gc, String>,
     }
 
-    fn tree_node(tag: usize, kids: Vec<Gc<RwLock<TreeNode>>>) -> Gc<RwLock<TreeNode>> {
-        Gc::new(RwLock::new(TreeNode {
-            tag: Tag(tag),
-            kids,
-        }))
+    #[derive(Trace)]
+    enum EdgeKinds<'gc> {
+        _Unnamed(Gc<'gc, String>),
+        _Named { _edge: Gc<'gc, String> },
+        _Unit,
     }
 
-    #[test]
-    fn release_cascade_finalizes_children_before_parents() {
-        init_gc();
+    #[derive(Trace)]
+    struct SkipsPlain<'gc>(Gc<'gc, String>, #[trace(skip)] NonNull<()>);
 
-        // 0 -> (1 -> (3, 4), 2 -> 5)
-        let root = tree_node(
-            0,
-            vec![
-                tree_node(1, vec![tree_node(3, Vec::new()), tree_node(4, Vec::new())]),
-                tree_node(2, vec![tree_node(5, Vec::new())]),
-            ],
-        );
-
-        collect_garbage_sync();
-        collect_garbage_sync();
-        FINALIZE_ORDER.lock().clear();
-
-        drop(root);
-        collect_garbage_sync();
-        collect_garbage_sync();
-
-        let order = FINALIZE_ORDER.lock().clone();
-        assert_eq!(order.len(), 6, "not every node finalized: {order:?}");
-        let at = |tag| order.iter().position(|&t| t == tag).unwrap();
-        for (child, parent) in [(3, 1), (4, 1), (5, 2), (1, 0), (2, 0)] {
-            assert!(at(child) < at(parent), "{child} finalized after {parent}");
-        }
+    #[derive(Trace)]
+    enum SkipsPlainKinds<'gc> {
+        _Edge(Gc<'gc, String>),
+        _Plain(#[trace(skip)] NonNull<()>),
     }
 
-    /// Deep enough to exhaust the collector's 2 MiB stack in any build profile.
-    const DEEP: usize = 200_000;
+    #[derive(Trace)]
+    struct SkipsDrop<'gc>(#[trace(skip)] Arc<()>, Gc<'gc, String>);
 
-    #[derive(Default, Trace)]
-    struct DeepNode {
-        next: Option<Gc<RwLock<DeepNode>>>,
-        chain: Option<Gc<RwLock<DeepNode>>>,
-        out: Option<Arc<()>>,
+    #[derive(Trace)]
+    enum SkipsDropKinds<'gc> {
+        _Owned {
+            #[trace(skip)]
+            _owned: Arc<()>,
+        },
+        _Edge(Gc<'gc, String>),
     }
 
-    fn deep_chain(len: usize, out: &Arc<()>) -> Gc<RwLock<DeepNode>> {
-        let mut head = Gc::new(RwLock::new(DeepNode {
-            out: Some(out.clone()),
-            ..Default::default()
-        }));
-        for _ in 1..len {
-            head = Gc::new(RwLock::new(DeepNode {
-                next: Some(head),
-                ..Default::default()
-            }));
-        }
-        head
+    #[derive(Trace)]
+    struct Unit;
+
+    #[derive(Trace)]
+    struct UnitWithDrop;
+
+    impl Drop for UnitWithDrop {
+        fn drop(&mut self) {}
+    }
+
+    #[derive(Trace)]
+    struct Generic<T>(T);
+
+    #[derive(Trace)]
+    enum GenericKinds<T> {
+        _Some(T),
+    }
+
+    /// Says nothing about its finalizer.
+    struct Silent;
+
+    unsafe impl Trace for Silent {
+        unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {}
+        unsafe fn finalize(&mut self) {}
     }
 
     #[test]
-    fn deep_chain_drop_releases_fully() {
-        init_gc();
-
-        let out = Arc::new(());
-        let head = deep_chain(DEEP, &out);
-        assert_eq!(Arc::strong_count(&out), 2);
-
-        // Do not remove these. Until every node has been through an epoch its
-        // buffered flag stops the cascade after a single node, so without them
-        // the drop below never recurses deeply and this test passes even
-        // against the unfixed recursive cascade.
-        collect_garbage_sync();
-        collect_garbage_sync();
-
-        drop(head);
-        collect_garbage_sync();
-        collect_garbage_sync();
-        assert_eq!(Arc::strong_count(&out), 1, "deep chain not fully released");
+    fn a_derived_type_with_only_edges_and_plain_data_is_not_finalized() {
+        assert!(!flag::<Edges>());
+        assert!(!flag::<EdgeKinds>());
+        assert!(!flag::<SkipsPlain>());
+        assert!(!flag::<SkipsPlainKinds>());
+        assert!(!flag::<Unit>());
+        assert!(!flag::<Generic<usize>>());
+        assert!(!flag::<GenericKinds<usize>>());
+        assert!(!flag::<Gc<String>>());
+        assert!(!flag::<Option<Gc<String>>>());
+        assert!(!flag::<Either<Gc<String>, usize>>());
+        assert!(!flag::<RustContinuation>());
+        assert!(!flag::<Pair>());
+        assert!(!flag::<IntegerObject>());
+        assert!(!flag::<FloatObject>());
     }
 
-    /// Covers the other entry point: `free_cycle` reaching the cascade through
-    /// `cyclic_decrement`, rather than the rc-zero sweep.
     #[test]
-    fn deep_chain_behind_freed_cycle_releases_fully() {
-        init_gc();
+    fn a_derived_type_is_finalized_if_a_field_is() {
+        assert!(flag::<SkipsDrop>());
+        assert!(flag::<SkipsDropKinds>());
+        assert!(flag::<UnitWithDrop>());
+        assert!(flag::<Generic<String>>());
+        assert!(flag::<GenericKinds<String>>());
+        assert!(flag::<Generic<Silent>>());
+        assert!(flag::<Vec<Gc<String>>>());
+        assert!(flag::<Either<String, usize>>() && flag::<Either<usize, String>>());
+        assert!(flag::<RootedValue>());
+        assert!(flag::<SharedObject>());
+    }
 
-        let out = Arc::new(());
-        let chain = deep_chain(DEEP, &out);
-        // Do not remove these; same reason as the previous test.
-        collect_garbage_sync();
-        collect_garbage_sync();
+    #[test]
+    fn a_new_cell_is_not_finalized() {
+        heap().mutator().enter(|scope| {
+            let cell = SchemeCell::new(scope, Value::null());
+            let object = cell.into_value().object().unwrap();
+            assert!(!unsafe { object.needs_finalize() });
+        });
+    }
 
-        let a = Gc::new(RwLock::new(DeepNode::default()));
-        let b = Gc::new(RwLock::new(DeepNode::default()));
-        a.write().next = Some(b.clone());
-        b.write().next = Some(a.clone());
-        b.write().chain = Some(chain.clone());
+    /// The flags of the objects that `code` gives.
+    #[cfg(not(feature = "async"))]
+    fn flags(code: &str) -> Vec<bool> {
+        let m = &mut Runtime::handle().mutator();
+        let values = TopLevelEnvironment::new_repl()
+            .eval(m, ImportPolicy::Allow, code)
+            .unwrap();
+        m.enter(|scope| {
+            values
+                .iter()
+                .map(|value| unsafe { value.read(scope).object().unwrap().needs_finalize() })
+                .collect()
+        })
+    }
 
-        drop(a);
-        drop(b);
-        // Trial-deletes the a/b cycle.
-        collect_garbage_sync();
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn scheme_objects_that_hold_only_values_are_not_finalized() {
+        let code = "(import (rnrs))
+                    (define-record-type point (fields x (mutable y)))
+                    (define-record-type point3 (parent point) (fields z))
+                    (define-record-type empty)
+                    (define (adder n) (lambda (m) (+ n m)))
+                    (values (cons 1 2) '(1) (adder 1) car (vector 1 \"a\") (vector)
+                            (make-point 1 2) (make-point3 1 2 \"a\") (make-empty)
+                            (expt 2 100) (- (expt 2 100000)) (greatest-fixnum) 1e300
+                            (string #\\a))";
+        assert_eq!(flags(code), [false; 14]);
+    }
 
-        // Frees a/b, whose chain edge then decrements the head to zero.
-        drop(chain);
-        collect_garbage_sync();
-        collect_garbage_sync();
-        assert_eq!(
-            Arc::strong_count(&out),
-            1,
-            "chain behind freed cycle not released"
-        );
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn scheme_objects_that_own_memory_are_finalized() {
+        let code = "(import (rnrs))
+                    (define-record-type point)
+                    (values (make-bytevector 1 0) (make-eq-hashtable)
+                            (current-output-port) 1/3 1+2i
+                            (record-type-descriptor point))";
+        assert_eq!(flags(code), [true; 6]);
+    }
+}
+
+#[cfg(all(test, feature = "barrier_count", not(feature = "async")))]
+mod barrier_tests {
+    use crate::{ast::ImportPolicy, env::TopLevelEnvironment, runtime::Runtime};
+    use scheme_rs_gc::barrier_count;
+
+    /// Runs `setup`, then counts the barriers while `code` runs.
+    fn barriers_during(setup: &str, code: &str) -> usize {
+        let m = &mut Runtime::handle().mutator();
+        let env = TopLevelEnvironment::new_repl();
+        env.eval(m, ImportPolicy::Allow, "(import (rnrs))").unwrap();
+        env.eval(m, ImportPolicy::Allow, setup).unwrap();
+        let before = barrier_count();
+        env.eval(m, ImportPolicy::Allow, code).unwrap();
+        barrier_count() - before
+    }
+
+    const N: usize = 100;
+    const LOOP: &str = "(do ((i 0 (+ i 1))) ((= i 100)) (step!))";
+
+    #[test]
+    fn set_on_a_global_reaches_the_barrier() {
+        let setup = "(define g 0) (define (step!) (set! g (+ g 1)))";
+        assert!(barriers_during(setup, LOOP) >= N);
+    }
+
+    #[test]
+    fn set_on_a_captured_variable_reaches_the_barrier() {
+        let setup = "(define step!
+                       (let ((n 0))
+                         (lambda () (set! n (+ n 1)))))";
+        assert!(barriers_during(setup, LOOP) >= N);
+    }
+
+    #[test]
+    fn a_record_mutator_reaches_the_barrier() {
+        let setup = "(define-record-type counter (fields (mutable n)))
+                     (define c (make-counter 0))
+                     (define (step!) (counter-n-set! c (+ (counter-n c) 1)))";
+        assert!(barriers_during(setup, LOOP) >= N);
     }
 }

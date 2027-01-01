@@ -3,20 +3,23 @@
 use crate::{
     ast::{ImportSet, LibraryName, LibrarySpec, Primitive, Version},
     env::{
-        Binding, Export, Global, Import, LibraryState, Scope, TOP_LEVEL_BINDINGS, TopLevelBinding,
-        TopLevelEnvironment, TopLevelEnvironmentInner, TopLevelKind, add_binding,
+        Binding, Export, Global, Import, LibraryState, Scope, TopLevelBinding, TopLevelEnvironment,
+        TopLevelEnvironmentInner, TopLevelKind, add_binding,
     },
     exceptions::{Exception, ImportError},
-    gc::{Gc, Trace},
-    proc::{BridgePtr, FuncPtr, KnownFunc, ProcDebugInfo, Procedure},
+    gc::{GcScope, Mutator},
+    proc::{BridgePtr, FuncPtr, KnownFunc, ProcDebugInfo, Procedure, RootedProcedure},
     symbols::Symbol,
-    syntax::{Identifier, Syntax},
+    syntax::Identifier,
     value::{Cell, Value},
 };
 
+#[cfg(not(feature = "async"))]
+use std::fs;
 use std::{
+    io,
     path::{Path, PathBuf},
-    sync::{LazyLock, OnceLock},
+    sync::{Arc, LazyLock, OnceLock},
 };
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -25,13 +28,14 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 pub use inventory;
 
 #[cfg(feature = "async")]
-use async_lock::RwLock;
+use async_lock::{RwLock, RwLockWriteGuard};
 
 #[cfg(feature = "async")]
 use futures::future::BoxFuture;
 
+use parking_lot::Mutex;
 #[cfg(not(feature = "async"))]
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockWriteGuard};
 
 /// Define and register a Scheme procedure in Rust.
 pub use scheme_rs_macros::define;
@@ -143,16 +147,18 @@ inventory::collect!(BridgeFn);
 #[folder = "scheme"]
 struct Stdlib;
 
-#[derive(Default, Trace)]
+#[derive(Default)]
 pub(crate) struct RegistryInner {
     pub(crate) libs: HashMap<Vec<Symbol>, TopLevelEnvironment>,
     dep_graph: HashMap<Vec<Symbol>, HashSet<Vec<Symbol>>>,
-    #[trace(skip)]
-    loading: HashSet<Vec<Symbol>>,
 }
 
 static PRIMITIVES_SCOPE: LazyLock<Scope> = LazyLock::new(Scope::new);
-pub(crate) static PRIMITIVES_LIB: OnceLock<TopLevelEnvironment> = OnceLock::new();
+static PRIMITIVES_LIB: OnceLock<TopLevelEnvironment> = OnceLock::new();
+
+pub(crate) fn primitives_lib() -> TopLevelEnvironment {
+    PRIMITIVES_LIB.get().unwrap().clone()
+}
 
 pub(crate) fn primitive(name: Symbol) -> Binding {
     crate::env::resolve(&Identifier::from_symbol(name, *PRIMITIVES_SCOPE)).unwrap()
@@ -176,18 +182,19 @@ impl RegistryInner {
 
     fn register_bridges<'a>(
         &mut self,
+        scope: &GcScope<'_>,
         bridges: impl Iterator<Item = &'a BridgeFn>,
     ) -> Result<(), Exception> {
-        struct Lib {
+        struct Lib<'gc> {
             version: Version,
-            syms: HashMap<Symbol, (Procedure, bool)>,
+            syms: HashMap<Symbol, (Procedure<'gc>, bool)>,
         }
 
         let mut new_libs = HashMap::<Vec<Symbol>, Lib>::default();
 
         for bridge_fn in bridges {
             let debug_info = ProcDebugInfo::from_bridge_fn(bridge_fn.name, bridge_fn.debug_info);
-            let lib_name = LibraryName::from_str(bridge_fn.lib_name, None)?;
+            let lib_name = LibraryName::from_str(scope, bridge_fn.lib_name, None)?;
             let lib = new_libs.entry(lib_name.name).or_insert_with(|| Lib {
                 version: lib_name.version,
                 syms: HashMap::default(),
@@ -197,6 +204,7 @@ impl RegistryInner {
                 Symbol::intern(bridge_fn.name),
                 (
                     Procedure::with_debug_info(
+                        scope,
                         [],
                         match bridge_fn.wrapper {
                             Bridge::Sync(func) => FuncPtr::Bridge(func),
@@ -212,14 +220,14 @@ impl RegistryInner {
         }
 
         for (name, lib) in new_libs {
-            let scope = Scope::new();
+            let lib_scope = Scope::new();
 
             let exports = lib
                 .syms
                 .into_iter()
                 .map(|(name, (proc, is_keyword))| {
                     let binding = Binding::new();
-                    add_binding(Identifier::from_symbol(name, scope), binding);
+                    add_binding(Identifier::from_symbol(name, lib_scope), binding);
                     (
                         name,
                         proc,
@@ -232,7 +240,7 @@ impl RegistryInner {
                 })
                 .collect::<Vec<_>>();
 
-            let tle = TopLevelEnvironment(Gc::new(TopLevelEnvironmentInner {
+            let tle = TopLevelEnvironment(Arc::new(TopLevelEnvironmentInner {
                 kind: TopLevelKind::Libary {
                     name: LibraryName {
                         version: lib.version,
@@ -245,23 +253,22 @@ impl RegistryInner {
                     .iter()
                     .map(|(name, _, _, export)| (*name, export.clone()))
                     .collect(),
-                state: RwLock::new(LibraryState::BridgesDefined),
-                scope,
+                progress: Default::default(),
+                state: Mutex::new(LibraryState::BridgesDefined),
+                scope: lib_scope,
             }));
 
             for (name, proc, is_keyword, export) in exports {
                 let binding = if is_keyword {
-                    TopLevelBinding::Keyword(proc)
+                    TopLevelBinding::Keyword(RootedProcedure::new(scope, proc))
                 } else {
-                    TopLevelBinding::Global(Global::new(
-                        name,
-                        Cell::new(Value::from(proc)),
-                        false,
+                    TopLevelBinding::Global(
+                        Global::new(scope, name, Cell::new(scope, Value::from(proc)), false),
                         tle.clone(),
-                    ))
+                    )
                 };
 
-                TOP_LEVEL_BINDINGS.lock().insert(export.binding, binding);
+                binding.define(export.binding);
             }
 
             self.libs.insert(name, tle);
@@ -270,10 +277,10 @@ impl RegistryInner {
     }
 
     /// Construct a Registry with all of the available bridge functions and special keywords.
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(scope: &GcScope<'_>) -> Self {
         let mut this = Self::default();
 
-        this.register_bridges(inventory::iter::<BridgeFn>())
+        this.register_bridges(scope, inventory::iter::<BridgeFn>())
             .expect("statically-linked bridge has invalid lib_name");
 
         // Define the special keyword libraries:
@@ -301,9 +308,7 @@ impl RegistryInner {
             let name = Symbol::intern(name);
             let binding = Binding::new();
             add_binding(Identifier::from_symbol(name, *PRIMITIVES_SCOPE), binding);
-            TOP_LEVEL_BINDINGS
-                .lock()
-                .insert(binding, TopLevelBinding::Primitive(primitive));
+            TopLevelBinding::Primitive(primitive).define(binding);
             (
                 name,
                 Export {
@@ -314,7 +319,7 @@ impl RegistryInner {
         })
         .collect();
         let name = vec![Symbol::intern("scheme-rs"), Symbol::intern("primitives")];
-        let primitives_lib = TopLevelEnvironment(Gc::new(TopLevelEnvironmentInner {
+        let primitives_lib = TopLevelEnvironment(Arc::new(TopLevelEnvironmentInner {
             kind: TopLevelKind::Libary {
                 name: LibraryName {
                     version: Version::from([6]),
@@ -324,7 +329,8 @@ impl RegistryInner {
             },
             imports: RwLock::new(HashMap::default()),
             exports,
-            state: RwLock::new(LibraryState::BridgesDefined),
+            progress: Default::default(),
+            state: Mutex::new(LibraryState::BridgesDefined),
             scope: *PRIMITIVES_SCOPE,
         }));
 
@@ -357,9 +363,10 @@ impl RegistryInner {
     #[maybe_async]
     fn load_lib_from_dir(
         &mut self,
+        m: &mut Mutator,
         path: &Path,
         path_suffix: &str,
-        scope: Scope,
+        lib_scope: Scope,
     ) -> Result<Option<TopLevelEnvironment>, Exception> {
         for ext in ["sls", "ss", "scm"] {
             let path = path.join(format!("{path_suffix}.{ext}"));
@@ -369,15 +376,9 @@ impl RegistryInner {
             let contents = maybe_await!(read_to_string(&path))?;
 
             let file_name = path.file_name().unwrap().to_string_lossy();
-            let form = Syntax::from_str(&contents, Some(&file_name))?;
-
-            let form = match form.as_list() {
-                Some([form, end]) if end.is_null() => form,
-                _ => return Err(Exception::error("library is malformed")),
-            };
-            let spec = LibrarySpec::parse(form)?;
+            let spec = LibrarySpec::from_str(m, &contents, &file_name)?;
             return Ok(Some(maybe_await!(
-                TopLevelEnvironment::from_spec_with_scope(spec, path, scope, self)
+                TopLevelEnvironment::from_spec_with_scope(m, spec, path, lib_scope, self)
             )?));
         }
 
@@ -387,12 +388,13 @@ impl RegistryInner {
     // TODO: This function is quite messy, so it would be nice to do a little
     // clean up on it.
     #[maybe_async]
-    fn load_lib(&mut self, name: &[Symbol]) -> Result<TopLevelEnvironment, Exception> {
-        let scope = if let Some(lib) = self.libs.get(name) {
-            if !matches!(
-                *maybe_await!(lib.0.state.read()),
-                LibraryState::BridgesDefined
-            ) {
+    fn load_lib(
+        &mut self,
+        m: &mut Mutator,
+        name: &[Symbol],
+    ) -> Result<TopLevelEnvironment, Exception> {
+        let lib_scope = if let Some(lib) = self.libs.get(name) {
+            if !matches!(*lib.0.state.lock(), LibraryState::BridgesDefined) {
                 return Ok(lib.clone());
             }
             lib.0.scope
@@ -412,7 +414,7 @@ impl RegistryInner {
             .expect("If we can't get the current working directory, we can't really do much");
         let lib = if cfg!(feature = "load-libraries-from-fs")
             && let Some(lib) =
-                maybe_await!(self.load_lib_from_dir(&curr_path, &path_suffix, scope))?
+                maybe_await!(self.load_lib_from_dir(m, &curr_path, &path_suffix, lib_scope))?
         {
             lib
         } else {
@@ -423,7 +425,8 @@ impl RegistryInner {
             );
 
             if cfg!(feature = "load-libraries-from-fs")
-                && let Some(lib) = maybe_await!(self.load_lib_from_dir(&path, &path_suffix, scope))?
+                && let Some(lib) =
+                    maybe_await!(self.load_lib_from_dir(m, &path, &path_suffix, lib_scope))?
             {
                 lib
             } else {
@@ -431,20 +434,16 @@ impl RegistryInner {
                 let file_name = format!("{path_suffix}.sls");
                 if let Some(lib) = Stdlib::get(&file_name) {
                     let contents = std::str::from_utf8(&lib.data).unwrap();
-                    let form = Syntax::from_str(contents, Some(&file_name))?;
-                    let form = match form.as_list() {
-                        Some([form, end]) if end.is_null() => form,
-                        _ => return Err(Exception::error("library is malformed")),
-                    };
-                    let spec = LibrarySpec::parse(form)?;
+                    let spec = LibrarySpec::from_str(m, contents, &file_name)?;
                     maybe_await!(TopLevelEnvironment::from_spec_with_scope(
+                        m,
                         spec,
                         PathBuf::from(file_name),
-                        scope,
+                        lib_scope,
                         self,
                     ))?
                 } else if let Some(lib) = self.libs.get(name) {
-                    *maybe_await!(lib.0.state.write()) = LibraryState::Invoked;
+                    *lib.0.state.lock() = LibraryState::Invoked;
                     lib.clone()
                 } else {
                     return Err(error::library_not_found());
@@ -457,21 +456,33 @@ impl RegistryInner {
 
     /// Load a set of symbols from a library with the given import set.
     #[cfg(not(feature = "async"))]
-    pub(crate) fn import(&mut self, import_set: ImportSet) -> ImportIter<'_> {
-        self.import_inner(import_set)
+    pub(crate) fn import<'a>(
+        &'a mut self,
+        m: &'a mut Mutator,
+        import_set: ImportSet,
+    ) -> ImportIter<'a> {
+        self.import_inner(m, import_set)
     }
 
     /// Load a set of symbols from a library with the given import set.
     #[cfg(feature = "async")]
-    pub(crate) fn import(&mut self, import_set: ImportSet) -> ImportIterFuture<'_> {
-        Box::pin(self.import_inner(import_set))
+    pub(crate) fn import<'a>(
+        &'a mut self,
+        m: &'a mut Mutator,
+        import_set: ImportSet,
+    ) -> ImportIterFuture<'a> {
+        Box::pin(self.import_inner(m, import_set))
     }
 
     #[maybe_async]
-    pub(crate) fn import_inner(&mut self, import_set: ImportSet) -> ImportIter<'_> {
+    pub(crate) fn import_inner<'a>(
+        &'a mut self,
+        m: &'a mut Mutator,
+        import_set: ImportSet,
+    ) -> ImportIter<'a> {
         match import_set {
             ImportSet::Library(lib_import) => {
-                let lib = maybe_await!(self.load_lib(&lib_import.name)).map_err(|err| {
+                let lib = maybe_await!(self.load_lib(m, &lib_import.name)).map_err(|err| {
                     let lib_name = lib_import
                         .name
                         .iter()
@@ -509,51 +520,58 @@ impl RegistryInner {
                 })) as DynIter<'_>)
             }
             ImportSet::Only { set, allowed } => Ok(Box::new(
-                maybe_await!(self.import(*set))?
+                maybe_await!(self.import(m, *set))?
                     .filter(move |(import, _)| allowed.contains(import)),
             ) as DynIter<'_>),
             ImportSet::Except { set, disallowed } => Ok(Box::new(
-                maybe_await!(self.import(*set))?
+                maybe_await!(self.import(m, *set))?
                     .filter(move |(import, _)| !disallowed.contains(import)),
             ) as DynIter<'_>),
             ImportSet::Prefix { set, prefix } => {
                 let prefix = prefix.to_str();
-                Ok(
-                    Box::new(maybe_await!(self.import(*set))?.map(move |(name, import)| {
+                Ok(Box::new(
+                    maybe_await!(self.import(m, *set))?.map(move |(name, import)| {
                         (
                             Symbol::intern(&format!("{prefix}{}", name.to_str())),
                             import,
                         )
-                    })) as DynIter<'_>,
-                )
+                    }),
+                ) as DynIter<'_>)
             }
             ImportSet::Rename { set, mut renames } => Ok(Box::new(
-                maybe_await!(self.import(*set))?
+                maybe_await!(self.import(m, *set))?
                     .map(move |(name, import)| (renames.remove(&name).unwrap_or(name), import)),
             ) as DynIter<'_>),
         }
     }
 }
 
-#[derive(Trace, Clone)]
-pub(crate) struct Registry(pub(crate) Gc<RwLock<RegistryInner>>);
+#[derive(Clone)]
+pub(crate) struct Registry(pub(crate) Arc<RwLock<RegistryInner>>);
 
 impl Registry {
-    pub(crate) fn new() -> Self {
-        Self(Gc::new(RwLock::new(RegistryInner::new())))
+    pub(crate) fn new(scope: &GcScope<'_>) -> Self {
+        Self(Arc::new(RwLock::new(RegistryInner::new(scope))))
+    }
+
+    /// The lock is held while a library is loaded, which can pause, so the caller
+    /// must be outside of a scope.
+    #[cfg(not(feature = "async"))]
+    pub(crate) fn write(&self, _: &Mutator) -> RwLockWriteGuard<'_, RegistryInner> {
+        self.0.write()
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) async fn write(&self, _: &mut Mutator) -> RwLockWriteGuard<'_, RegistryInner> {
+        self.0.write().await
     }
 
     #[maybe_async]
-    pub(crate) fn def_lib(&self, lib: &str, path: &str) -> Result<(), Exception> {
-        let form = Syntax::from_str(lib, Some(path))?;
-        let form = match form.as_list() {
-            Some([form, end]) if end.is_null() => form,
-            _ => return Err(Exception::error("library is malformed")),
-        };
-        let spec = LibrarySpec::parse(form)?;
+    pub(crate) fn def_lib(&self, m: &mut Mutator, lib: &str, path: &str) -> Result<(), Exception> {
+        let spec = LibrarySpec::from_str(m, lib, path)?;
         let name = spec.name.name.clone();
-        let lib = maybe_await!(TopLevelEnvironment::from_spec(spec, PathBuf::from(path)))?;
-        let mut this_mut = maybe_await!(self.0.write());
+        let lib = maybe_await!(TopLevelEnvironment::from_spec(m, spec, PathBuf::from(path)))?;
+        let mut this_mut = maybe_await!(self.write(m));
         this_mut.libs.insert(name, lib);
         Ok(())
     }
@@ -575,11 +593,11 @@ async fn try_exists(path: &Path) -> std::io::Result<bool> {
 }
 
 #[cfg(not(feature = "async"))]
-fn read_to_string(path: &Path) -> std::io::Result<String> {
-    std::fs::read_to_string(path)
+fn read_to_string(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path)
 }
 
 #[cfg(feature = "tokio")]
-async fn read_to_string(path: &Path) -> std::io::Result<String> {
+async fn read_to_string(path: &Path) -> io::Result<String> {
     tokio::fs::read_to_string(path).await
 }
