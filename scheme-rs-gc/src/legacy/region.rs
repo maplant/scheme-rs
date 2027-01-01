@@ -10,8 +10,8 @@ use allocator_api2::alloc::{AllocError, Allocator};
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::large::LargeSpace;
-use crate::large::PAGE;
+use super::large::LargeSpace;
+use super::large::PAGE;
 
 pub const BLOCK_SIZE: usize = 32 * 1024;
 pub const LINE_SIZE: usize = 256;

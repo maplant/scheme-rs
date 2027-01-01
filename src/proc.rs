@@ -88,7 +88,7 @@ use crate::{
     syntax::Span,
     value::Value,
 };
-use scheme_rs_gc::HeapObject;
+use scheme_rs_gc::legacy::HeapObject;
 use scheme_rs_macros::{define, maybe_async, maybe_await};
 use std::{
     alloc::Layout,

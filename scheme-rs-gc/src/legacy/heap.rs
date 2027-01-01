@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use allocator_api2::alloc::{AllocError, Allocator, Global};
 use parking_lot::Mutex;
 
-use crate::{
+use super::{
     Mutator, ObjectModel, Reclaimer,
     large::PAGE,
     large::Run,

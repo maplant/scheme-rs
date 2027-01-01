@@ -1,35 +1,36 @@
 #![allow(dead_code)]
 
-use core::{alloc::Layout, ptr::NonNull};
+use core::{alloc::Layout, mem::transmute, ptr::NonNull};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use scheme_rs_gc::{
-    AllocError, Allocator, BLOCK_SIZE, Global, Heap, LINE_SIZE, Mutator, ObjectModel,
+    AllocError, Allocator, Arena, Cursor, Global, HeapArray, LINE_SIZE, ObjectHeader, PAGE_SIZE,
+    USABLE_LINES_PER_PAGE,
 };
 
-/// Test objects keep their layout in their first 16 bytes.
-pub struct TestModel;
+/// Test objects keep their layout in their first 16 bytes
+pub struct TestHeader {
+    layout: Layout,
+}
 
-unsafe impl ObjectModel for TestModel {
-    type Header = Layout;
-
-    fn layout(header: &Layout) -> Layout {
-        *header
+unsafe impl ObjectHeader for TestHeader {
+    fn layout(&self) -> Layout {
+        self.layout
     }
 }
 
-pub type TestHeap<A = Global> = Heap<TestModel, A>;
+pub type TestArena<A = Global> = Arena<TestHeader, A>;
 
-pub const LINES_PER_BLOCK: usize = BLOCK_SIZE / LINE_SIZE;
+pub const LINES_PER_PAGE: usize = USABLE_LINES_PER_PAGE;
 
 pub const HEAP_BYTES: usize = 16 << 20;
 
-pub fn test_heap() -> TestHeap {
-    TestHeap::new(HEAP_BYTES).unwrap()
+pub fn test_arena() -> TestArena {
+    TestArena::new(HEAP_BYTES).unwrap()
 }
 
-pub fn total_blocks<A: Allocator>(heap: &TestHeap<A>) -> usize {
-    heap.budget() / BLOCK_SIZE
+pub fn total_blocks<A: Allocator>(arena: &TestArena<A>) -> usize {
+    arena.budget() / PAGE_SIZE
 }
 
 pub fn stamp(obj: NonNull<u8>, layout: Layout) -> NonNull<u8> {
@@ -38,23 +39,23 @@ pub fn stamp(obj: NonNull<u8>, layout: Layout) -> NonNull<u8> {
 }
 
 pub fn init_obj<A: Allocator>(
-    m: &mut Mutator<'_, TestModel, A>,
+    m: &mut Cursor<'_, TestHeader, A>,
     size: usize,
     align: usize,
 ) -> NonNull<u8> {
     assert!(size >= size_of::<Layout>() && align >= align_of::<Layout>());
     let layout = Layout::from_size_align(size, align).unwrap();
-    stamp(m.alloc(layout).unwrap(), layout)
+    stamp(unsafe { m.alloc(layout) }.unwrap(), layout)
 }
 
 pub fn block_of(obj: NonNull<u8>) -> usize {
-    obj.addr().get() & !(BLOCK_SIZE - 1)
+    obj.addr().get() & !(PAGE_SIZE - 1)
 }
 
 /// Fills one fresh block with one-line objects and retires it.
-pub fn full_block<A: Allocator>(heap: &TestHeap<A>) -> Vec<NonNull<u8>> {
-    let mut m = heap.mutator();
-    let objs: Vec<_> = (0..LINES_PER_BLOCK)
+pub fn full_block<A: Allocator>(arena: &TestArena<A>) -> Vec<NonNull<u8>> {
+    let mut m = arena.cursor();
+    let objs: Vec<_> = (0..LINES_PER_PAGE)
         .map(|_| init_obj(&mut m, LINE_SIZE, 16))
         .collect();
     assert!(objs.iter().all(|&o| block_of(o) == block_of(objs[0])));
@@ -88,8 +89,25 @@ unsafe impl Allocator for &Counting {
         Global.allocate(layout)
     }
 
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if self.fail.load(Ordering::Relaxed) {
+            return Err(AllocError);
+        }
+        self.allocs.fetch_add(1, Ordering::Relaxed);
+        Global.allocate_zeroed(layout)
+    }
+
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         self.deallocs.fetch_add(1, Ordering::Relaxed);
         unsafe { Global.deallocate(ptr, layout) }
     }
+}
+
+/// Takes a value out of its scope, as the main crate's handles will.
+///
+/// # Safety
+///
+/// The array is a root until it is used in a scope of its own heap.
+pub unsafe fn erase<T>(array: HeapArray<'_, T>) -> HeapArray<'static, T> {
+    unsafe { transmute(array) }
 }

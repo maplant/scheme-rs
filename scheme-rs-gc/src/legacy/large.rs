@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::region::BLOCK_SIZE;
+use super::region::BLOCK_SIZE;
 
 pub(crate) const PAGE: usize = 4096; // bytes
 
@@ -155,10 +155,10 @@ impl LargeSpace {
 
 #[cfg(test)]
 mod tests {
-    use crate::large::BLOCK_SIZE;
-    use crate::large::LargeSpace;
-    use crate::large::PAGE;
-    use crate::large::Run;
+    use super::BLOCK_SIZE;
+    use super::LargeSpace;
+    use super::PAGE;
+    use super::Run;
     use core::ops::Deref;
     use core::ptr::NonNull;
     use std::alloc::Layout;

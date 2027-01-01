@@ -12,7 +12,7 @@
 //! providing all of the semantics Scheme expects and also plays nicely as a
 //! Rust type (no need to root/unroot).
 
-pub use scheme_rs_gc::{HeapAlreadyCreated, HeapObject, init_gc, set_heap_size};
+pub use scheme_rs_gc::legacy::{HeapAlreadyCreated, HeapObject, init_gc, set_heap_size};
 pub use scheme_rs_macros::Trace;
 
 use std::{
@@ -26,7 +26,7 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use scheme_rs_gc::{HEADER_SIZE, VTable, collect_garbage as collect_garbage_sync};
+use scheme_rs_gc::legacy::{HEADER_SIZE, VTable, collect_garbage as collect_garbage_sync};
 use scheme_rs_macros::{maybe_async, maybe_await};
 #[cfg(feature = "tokio")]
 use tokio::task::spawn_blocking;
@@ -272,7 +272,7 @@ const fn vtable<T: GcOrTrace>() -> &'static VTable {
 
 #[allow(private_bounds)]
 pub(crate) unsafe fn unroot<T: GcOrTrace>(gc: &Gc<T>) {
-    unsafe { scheme_rs_gc::unroot(HeapObject::from_data(gc.ptr), vtable::<T>()) }
+    unsafe { scheme_rs_gc::legacy::unroot(HeapObject::from_data(gc.ptr), vtable::<T>()) }
 }
 
 /// A type that can be traced for garbage collection. Types that implement this

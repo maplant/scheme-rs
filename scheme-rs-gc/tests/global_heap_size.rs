@@ -1,6 +1,6 @@
 use core::alloc::Layout;
 
-use scheme_rs_gc::{BLOCK_SIZE, HeapObject, budget, set_heap_size};
+use scheme_rs_gc::legacy::{BLOCK_SIZE, HeapObject, budget, set_heap_size};
 
 #[test]
 fn set_heap_size_applies_before_first_use_and_fails_after() {

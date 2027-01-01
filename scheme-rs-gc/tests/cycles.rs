@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use scheme_rs_gc::{HeapObject, VTable, collect_garbage, init_gc, shutdown_gc, unroot};
+use scheme_rs_gc::legacy::{HeapObject, VTable, collect_garbage, init_gc, shutdown_gc, unroot};
 
 struct Node {
     next: Option<HeapObject>,
