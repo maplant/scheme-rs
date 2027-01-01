@@ -1,6 +1,6 @@
 //! Lexical analysis of symbolic expressions
 
-use std::{fmt, sync::Arc};
+use std::fmt;
 
 use super::Span;
 use malachite::{Integer, base::num::conversion::traits::*, rational::Rational};
@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 
 use crate::{
     exceptions::Exception,
-    num::{self, NumberRepr, SimpleNumber},
+    num::{self, SimpleNumber},
     ports::{PortData, PortInfo},
 };
 
@@ -767,13 +767,11 @@ impl TryFrom<Number> for num::Number {
             } else {
                 SimpleNumber::Flonum(0.0)
             };
-            return Ok(num::Number(NumberRepr::Heap(Arc::new(
-                num::NumberInner::Complex(if value.is_polar {
-                    num::ComplexNumber::from_polar(real_part, imag_part)
-                } else {
-                    num::ComplexNumber::new(real_part, imag_part)
-                }),
-            ))));
+            return Ok(num::Number::from(if value.is_polar {
+                num::ComplexNumber::from_polar(real_part, imag_part)
+            } else {
+                num::ComplexNumber::new(real_part, imag_part)
+            }));
         }
 
         let part = value

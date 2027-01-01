@@ -39,6 +39,7 @@ use malachite::{
         num::{
             arithmetic::traits::{FloorSqrt, Mod, Parity, Pow},
             conversion::traits::{ConvertibleFrom, RoundingFrom, WrappingFrom},
+            logic::traits::SignificantBits,
         },
         rounding_modes::RoundingMode,
     },
@@ -207,16 +208,20 @@ impl Number {
         }
     }
 
-    pub fn pow(&self, rhs: &Number) -> Number {
+    pub fn pow(&self, rhs: &Number) -> Result<Number, Exception> {
         match (&*self.as_inner_ref(), &*rhs.as_inner_ref()) {
-            (NumberInner::Simple(base), NumberInner::Simple(exp)) => Number::from(base.pow(exp)),
-            (NumberInner::Simple(base), NumberInner::Complex(exp)) => {
-                Number::from(ComplexNumber::new(base.clone(), SimpleNumber::zero()).powc(exp))
+            (NumberInner::Simple(base), NumberInner::Simple(exp)) => {
+                Ok(Number::from(base.pow(exp)?))
             }
-            (NumberInner::Complex(base), NumberInner::Simple(exp)) => {
-                Number::from(base.powc(&ComplexNumber::new(exp.clone(), SimpleNumber::zero())))
+            (NumberInner::Simple(base), NumberInner::Complex(exp)) => Ok(Number::from(
+                ComplexNumber::new(base.clone(), SimpleNumber::zero()).powc(exp),
+            )),
+            (NumberInner::Complex(base), NumberInner::Simple(exp)) => Ok(Number::from(
+                base.powc(&ComplexNumber::new(exp.clone(), SimpleNumber::zero())),
+            )),
+            (NumberInner::Complex(base), NumberInner::Complex(exp)) => {
+                Ok(Number::from(base.powc(exp)))
             }
-            (NumberInner::Complex(base), NumberInner::Complex(exp)) => Number::from(base.powc(exp)),
         }
     }
 
@@ -250,16 +255,6 @@ impl Number {
     pub fn eqv(&self, rhs: &Self) -> bool {
         match (&*self.as_inner_ref(), &*rhs.as_inner_ref()) {
             (NumberInner::Simple(lhs), NumberInner::Simple(rhs)) => lhs.eqv(rhs),
-            (NumberInner::Complex(lhs), NumberInner::Simple(rhs))
-                if lhs.im.is_zero() && lhs.im.is_exact() == rhs.is_exact() =>
-            {
-                lhs.re.eqv(rhs)
-            }
-            (NumberInner::Simple(lhs), NumberInner::Complex(rhs))
-                if rhs.im.is_zero() && rhs.im.is_exact() == lhs.is_exact() =>
-            {
-                lhs.eqv(&rhs.re)
-            }
             (NumberInner::Complex(lhs), NumberInner::Complex(rhs)) => {
                 lhs.re.eqv(&rhs.re) && lhs.im.eqv(&rhs.im)
             }
@@ -427,7 +422,7 @@ impl SimpleNumber {
     pub fn to_string(&self, radix: u32, precision: Option<usize>) -> Option<String> {
         match radix {
             2 => match self {
-                SimpleNumber::Fixnum(i) => Some(format!("{i:b}")),
+                SimpleNumber::Fixnum(i) => Some(format!("{:b}", Integer::from(*i))),
                 SimpleNumber::BigInteger(i) => Some(format!("{i:b}")),
                 SimpleNumber::Rational(r) => {
                     let (n, d) = r.numerator_and_denominator_ref();
@@ -440,7 +435,7 @@ impl SimpleNumber {
                 SimpleNumber::Flonum(_) => None,
             },
             8 => match self {
-                SimpleNumber::Fixnum(i) => Some(format!("{i:o}")),
+                SimpleNumber::Fixnum(i) => Some(format!("{:o}", Integer::from(*i))),
                 SimpleNumber::BigInteger(i) => Some(format!("{i:o}")),
                 SimpleNumber::Rational(r) => {
                     let (n, d) = r.numerator_and_denominator_ref();
@@ -465,7 +460,7 @@ impl SimpleNumber {
                 }
             },
             16 => match self {
-                SimpleNumber::Fixnum(i) => Some(format!("{i:X}")),
+                SimpleNumber::Fixnum(i) => Some(format!("{:X}", Integer::from(*i))),
                 SimpleNumber::BigInteger(i) => Some(format!("{i:X}")),
                 SimpleNumber::Rational(r) => {
                     let (n, d) = r.numerator_and_denominator_ref();
@@ -512,7 +507,7 @@ impl SimpleNumber {
 
     pub fn is_positive(&self) -> bool {
         match self {
-            SimpleNumber::Fixnum(i) => i.is_positive(),
+            SimpleNumber::Fixnum(i) => *i >= 0,
             SimpleNumber::BigInteger(i) => *i >= 0i32,
             SimpleNumber::Rational(r) => *r >= 0i32,
             SimpleNumber::Flonum(r) => r.is_sign_positive(),
@@ -597,84 +592,79 @@ impl SimpleNumber {
         }
     }
 
-    pub fn pow(&self, p: &SimpleNumber) -> Self {
+    pub fn pow(&self, p: &SimpleNumber) -> Result<Self, Exception> {
+        // Lower bound on each integer component's size in bits; since max_bits >= 2,
+        // worst case is <= 16 MiB per integer component (up to 32 MiB for a rational).
+        const MAX_EXPT_BITS: u64 = 1 << 26;
+
         if self.is_zero() {
-            if p.is_zero() {
+            return Ok(if p.is_nan() {
+                Self::from(f64::NAN)
+            } else if p.is_zero() {
                 if self.is_exact() && p.is_exact() {
-                    return Self::from(1);
+                    Self::from(1)
                 } else {
-                    return Self::from(1.0);
+                    Self::from(1.0)
                 }
             } else if p.is_positive() {
                 if self.is_exact() && p.is_exact() {
-                    return Self::from(0);
+                    Self::from(0)
                 } else {
-                    return Self::from(0.0);
+                    Self::from(0.0)
                 }
             } else {
-                return Self::infinity();
-            }
+                Self::infinity()
+            });
         }
-        match (self, p) {
-            (SimpleNumber::Fixnum(l), SimpleNumber::Fixnum(r)) if *r >= 0 => {
-                SimpleNumber::from(Integer::from(*l).pow(*r as u64))
-            }
-            (SimpleNumber::Fixnum(l), SimpleNumber::Fixnum(r)) if *r < 0 => SimpleNumber::from(
-                Rational::from_integers(Integer::from(1), Integer::from(*l).pow(-*r as u64)),
-            ),
-            (SimpleNumber::Fixnum(l), SimpleNumber::BigInteger(i)) if *i >= 0 => {
-                let exp: Option<u64> = i.try_into().ok();
-                if let Some(exp) = exp {
-                    SimpleNumber::from(Integer::from(*l).pow(exp))
-                } else {
-                    SimpleNumber::infinity()
+        if self.is_exact() && matches!(p, SimpleNumber::Fixnum(_) | SimpleNumber::BigInteger(_)) {
+            let (neg_exp, exp_even, abs_exp) = match p {
+                SimpleNumber::Fixnum(0) => return Ok(Self::from(1)),
+                SimpleNumber::Fixnum(r) => (*r < 0, *r & 1 == 0, Some(r.unsigned_abs())),
+                SimpleNumber::BigInteger(i) if *i == 0 => return Ok(Self::from(1)),
+                SimpleNumber::BigInteger(i) if *i < 0 => {
+                    (true, i.even(), u64::try_from(&(-i)).ok())
                 }
+                SimpleNumber::BigInteger(i) => (false, i.even(), u64::try_from(i).ok()),
+                _ => unreachable!(),
+            };
+            if self.is_one() {
+                return Ok(Self::from(1));
             }
-            (SimpleNumber::Fixnum(l), SimpleNumber::BigInteger(i)) if *i < 0 => {
-                let exp: Option<u64> = (&(-i)).try_into().ok();
-                if let Some(exp) = exp {
-                    SimpleNumber::from(Rational::from_integers(
-                        Integer::from(1),
-                        Integer::from(*l).pow(exp),
-                    ))
-                } else {
-                    SimpleNumber::zero()
+            if self.is_neg_one() {
+                return Ok(Self::from(if exp_even { 1 } else { -1 }));
+            }
+            let max_bits = match self {
+                SimpleNumber::Fixnum(l) => u64::from(u64::BITS - l.unsigned_abs().leading_zeros()),
+                SimpleNumber::BigInteger(l) => l.unsigned_abs_ref().significant_bits(),
+                SimpleNumber::Rational(r) => {
+                    let (n, d) = r.numerator_and_denominator_ref();
+                    n.significant_bits().max(d.significant_bits())
                 }
-            }
-            (SimpleNumber::BigInteger(l), SimpleNumber::Fixnum(r)) if *r >= 0 => {
-                SimpleNumber::from(l.pow(*r as u64))
-            }
-            (SimpleNumber::BigInteger(l), SimpleNumber::Fixnum(r)) if *r < 0 => {
-                SimpleNumber::from(Rational::from_integers(Integer::from(1), l.pow(-*r as u64)))
-            }
-            (SimpleNumber::BigInteger(l), SimpleNumber::BigInteger(i)) if *i >= 0 => {
-                let exp: Option<u64> = i.try_into().ok();
-                if let Some(exp) = exp {
-                    SimpleNumber::from(l.pow(exp))
-                } else {
-                    SimpleNumber::infinity()
-                }
-            }
-            (SimpleNumber::BigInteger(l), SimpleNumber::BigInteger(i)) if *i < 0 => {
-                let exp: Option<u64> = (&(-i)).try_into().ok();
-                if let Some(exp) = exp {
+                SimpleNumber::Flonum(_) => unreachable!(),
+            };
+            let exp = abs_exp
+                .filter(|exp| exp.saturating_mul(max_bits - 1) <= MAX_EXPT_BITS)
+                .ok_or_else(|| Exception::implementation_restriction("expt result too large"))?;
+            return Ok(match (self, neg_exp) {
+                (SimpleNumber::Fixnum(l), false) => SimpleNumber::from(Integer::from(*l).pow(exp)),
+                (SimpleNumber::Fixnum(l), true) => SimpleNumber::from(Rational::from_integers(
+                    Integer::from(1),
+                    Integer::from(*l).pow(exp),
+                )),
+                (SimpleNumber::BigInteger(l), false) => SimpleNumber::from(l.pow(exp)),
+                (SimpleNumber::BigInteger(l), true) => {
                     SimpleNumber::from(Rational::from_integers(Integer::from(1), l.pow(exp)))
-                } else {
-                    SimpleNumber::zero()
                 }
-            }
-            (SimpleNumber::Rational(r), SimpleNumber::Fixnum(exp)) if *exp >= 0 => {
-                SimpleNumber::from(r.pow(*exp as u64))
-            }
-            (SimpleNumber::Rational(r), SimpleNumber::Fixnum(exp)) if *exp < 0 => {
-                SimpleNumber::from((Rational::from(1) / r).pow(-exp as u64))
-            }
-            (l, r) => {
-                let l = l.to_f64();
-                let r = r.to_f64();
-                SimpleNumber::from(l.powf(r))
-            }
+                (SimpleNumber::Rational(r), false) => SimpleNumber::from(r.pow(exp)),
+                (SimpleNumber::Rational(r), true) => {
+                    SimpleNumber::from((Rational::from(1) / r).pow(exp))
+                }
+                (SimpleNumber::Flonum(_), _) => unreachable!(),
+            });
         }
+        let l = self.to_f64();
+        let r = p.to_f64();
+        Ok(SimpleNumber::from(l.powf(r)))
     }
 
     pub fn sqrt(&self) -> Self {
@@ -693,7 +683,13 @@ impl SimpleNumber {
     // Numbers are only equivalent if they're the same exactness
     // Two NaNs are also treated as equivalent
     pub fn eqv(&self, rhs: &Self) -> bool {
-        (self.is_nan() && rhs.is_nan()) || (self.is_exact() == rhs.is_exact() && self == rhs)
+        match (self, rhs) {
+            (Self::Flonum(l), Self::Flonum(r)) => {
+                (l.is_nan() && r.is_nan()) || l.to_bits() == r.to_bits()
+            }
+            (Self::Flonum(_), _) | (_, Self::Flonum(_)) => false,
+            _ => self == rhs,
+        }
     }
 
     pub fn to_f64(&self) -> f64 {
@@ -807,7 +803,6 @@ impl_from_int!(i64);
 impl_from_int!(u8);
 impl_from_int!(u16);
 impl_from_int!(u32);
-impl_from_int!(u64);
 
 macro_rules! impl_from_large_int {
     ($ty:ty) => {
@@ -821,6 +816,8 @@ macro_rules! impl_from_large_int {
         }
     };
 }
+
+impl_from_large_int!(u64);
 
 impl_from_large_int!(i128);
 impl_from_large_int!(isize);
@@ -847,7 +844,11 @@ impl From<f64> for SimpleNumber {
 
 impl From<ComplexNumber> for Number {
     fn from(complex: ComplexNumber) -> Self {
-        Self(NumberRepr::Heap(Arc::new(NumberInner::Complex(complex))))
+        if complex.im.is_exact() && complex.im.is_zero() {
+            Self::from(complex.re)
+        } else {
+            Self(NumberRepr::Heap(Arc::new(NumberInner::Complex(complex))))
+        }
     }
 }
 
@@ -858,21 +859,9 @@ macro_rules! number_try_into_impl_integer {
 
             fn try_from(num: &SimpleNumber) -> Result<$ty, Self::Error> {
                 match num {
-                    SimpleNumber::Fixnum(i) => {
-                        // Since Fixnum is i64, we can just check for greater
-                        // than size_of::<u32>() to know if we should just cast
-                        // the value to the type or check for the right size.
-                        if size_of::<$ty>() > size_of::<u32>() {
-                            Ok(*i as $ty)
-                        } else if *i <= $ty::MAX as i64 && *i >= $ty::MIN as i64 {
-                            Ok(*i as $ty)
-                        } else {
-                            Err(Exception::not_representable(
-                                &format!("{i}"),
-                                stringify!($ty),
-                            ))
-                        }
-                    }
+                    SimpleNumber::Fixnum(i) => $ty::try_from(*i).map_err(|_| {
+                        Exception::not_representable(&format!("{i}"), stringify!($ty))
+                    }),
                     SimpleNumber::BigInteger(bigint) => $ty::convertible_from(bigint)
                         .then(|| $ty::wrapping_from(bigint))
                         .ok_or_else(|| {
@@ -900,13 +889,7 @@ macro_rules! number_try_into_impl_integer {
             fn from(num: &SimpleNumber) -> Option<$ty> {
                 match num {
                     SimpleNumber::Fixnum(i) => {
-                        if size_of::<$ty>() > size_of::<u32>() {
-                            Some(*i as $ty)
-                        } else if *i <= $ty::MAX as i64 && *i >= $ty::MIN as i64 {
-                            Some(*i as $ty)
-                        } else {
-                            None
-                        }
+                        $ty::convertible_from(*i).then(|| $ty::wrapping_from(*i))
                     }
                     SimpleNumber::BigInteger(bigint) => {
                         $ty::convertible_from(bigint).then(|| $ty::wrapping_from(bigint))
@@ -1206,7 +1189,7 @@ impl Neg for SimpleNumber {
 
     fn neg(self) -> Self {
         match self {
-            Self::Fixnum(i) => Self::Fixnum(-i),
+            Self::Fixnum(_) => -&self,
             Self::BigInteger(i) => Self::BigInteger(-i),
             Self::Rational(r) => Self::Rational(-r),
             Self::Flonum(r) => Self::Flonum(-r),
@@ -2176,7 +2159,11 @@ pub fn add(#[rest_args] args: Value) -> Result<Number, Exception> {
 }
 
 pub(crate) fn add_prim(vals: impl IntoIterator<Item = Value>) -> Result<Number, Exception> {
-    let mut result = Number::from(0i64);
+    let mut vals = vals.into_iter();
+    let Some(first) = vals.next() else {
+        return Ok(Number::from(0));
+    };
+    let mut result: Number = first.try_to()?;
     for val in vals {
         let num: Number = val.try_to()?;
         result = result + num;
@@ -2190,7 +2177,11 @@ pub fn mul(#[rest_args] args: Value) -> Result<Number, Exception> {
 }
 
 pub(crate) fn mul_prim(vals: impl IntoIterator<Item = Value>) -> Result<Number, Exception> {
-    let mut result = Number::from(1i64);
+    let mut vals = vals.into_iter();
+    let Some(first) = vals.next() else {
+        return Ok(Number::from(1));
+    };
+    let mut result: Number = first.try_to()?;
     for val in vals {
         let num: Number = val.try_to()?;
         result = result * num;
@@ -2408,14 +2399,19 @@ pub fn sqrt(z: Number) -> Number {
 }
 
 #[define(name = "exact-integer-sqrt", lib = "(rnrs base builtins (6))")]
-pub fn exact_integer_sqrt(arg: Integer) -> (Integer, Integer) {
+pub fn exact_integer_sqrt(arg: Integer) -> Result<(Integer, Integer), Exception> {
+    if arg < 0 {
+        return Err(Exception::error(
+            "exact-integer-sqrt requires a non-negative integer",
+        ));
+    }
     let s = (&arg).floor_sqrt();
     let r = arg - &s * &s;
-    (s, r)
+    Ok((s, r))
 }
 
 #[define(name = "expt", lib = "(rnrs base builtins (6))")]
-pub fn expt(z1: Number, z2: Number) -> Number {
+pub fn expt(z1: Number, z2: Number) -> Result<Number, Exception> {
     z1.pow(&z2)
 }
 
@@ -2439,20 +2435,20 @@ pub fn real_part(num: Number) -> Value {
 }
 
 #[define(name = "imag-part", lib = "(rnrs base builtins (6))")]
-pub fn imag_part(num: Number) -> Result<SimpleNumber, Exception> {
+pub fn imag_part(num: Number) -> SimpleNumber {
     if let Some(complex) = num.as_complex() {
-        Ok(complex.im.clone())
+        complex.im.clone()
     } else {
-        Err(Exception::error("expected complex number"))
+        SimpleNumber::zero()
     }
 }
 
 #[define(name = "magnitude", lib = "(rnrs base builtins (6))")]
 pub fn magnitude(num: Number) -> Value {
-    if let Some(complex) = num.as_complex() {
-        Value::from(complex.magnitude())
-    } else {
-        Value::from(num)
+    match &*num.as_inner_ref() {
+        NumberInner::Complex(complex) => Value::from(complex.magnitude()),
+        NumberInner::Simple(SimpleNumber::Flonum(r)) => Value::from(r.abs()),
+        NumberInner::Simple(simple) => Value::from(simple.abs()),
     }
 }
 
@@ -2689,6 +2685,289 @@ pub fn floor_modulo(n: SimpleNumber, d: SimpleNumber) -> Result<SimpleNumber, Ex
                 r
             };
             Ok(SimpleNumber::from(r))
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "async")))]
+mod tests {
+    use std::hash::DefaultHasher;
+
+    use super::*;
+    use crate::env::TopLevelEnvironment;
+
+    const EDGES: [i64; 8] = [0, 1, -1, -32, -256, i64::MIN, i64::MIN + 1, i64::MAX];
+
+    fn eval(env: &TopLevelEnvironment, code: &str) -> String {
+        let values = env.eval(true, code).unwrap();
+        values[0].to_string()
+    }
+
+    fn for_each_edge(check: impl Fn(&TopLevelEnvironment, i64, &str)) {
+        let env = TopLevelEnvironment::new_repl();
+        env.eval(true, "(import (rnrs)) (define big (expt 10 30))")
+            .unwrap();
+        for n in EDGES {
+            check(&env, n, &n.to_string());
+            check(&env, n, &format!("(- (+ big {n}) big)"));
+        }
+    }
+
+    #[test]
+    fn an_integer_is_printed_with_its_sign_in_each_radix() {
+        for_each_edge(|env, n, code| {
+            let (sign, abs) = (if n < 0 { "-" } else { "" }, n.unsigned_abs());
+            for (radix, digits) in [
+                (2, format!("{abs:b}")),
+                (8, format!("{abs:o}")),
+                (10, format!("{abs}")),
+                (16, format!("{abs:X}")),
+            ] {
+                let printed = eval(env, &format!("(number->string {code} {radix})"));
+                assert_eq!(printed, format!("{sign}{digits}"), "{code} radix {radix}");
+            }
+        });
+    }
+
+    #[test]
+    fn each_integer_converts_only_within_range() {
+        for_each_edge(|env, n, code| {
+            let value = env.eval(true, code).unwrap().pop().unwrap();
+            macro_rules! check {
+                ($($ty:ident),*) => {
+                    $(
+                        let expected = $ty::try_from(n).ok();
+                        assert_eq!(value.cast::<$ty>(), expected, "{code}");
+                        assert_eq!(value.try_to::<$ty>().ok(), expected, "{code}");
+                    )*
+                };
+            }
+            check!(
+                u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
+            );
+        });
+    }
+
+    #[test]
+    fn a_large_unsigned_integer_keeps_its_value() {
+        for n in [0, i64::MAX as u64, 1 << 63, u64::MAX] {
+            let number = SimpleNumber::from(n);
+            assert_eq!(number.to_string(10, None), Some(format!("{n}")));
+            assert_eq!(u64::try_from(number).unwrap(), n);
+        }
+    }
+
+    #[test]
+    fn an_exponent_can_be_each_integer() {
+        for_each_edge(|env, n, code| {
+            assert_eq!(eval(env, &format!("(expt 1 {code})")), "1");
+            let expected = if n % 2 == 0 { "1" } else { "-1" };
+            assert_eq!(eval(env, &format!("(expt -1 {code})")), expected);
+        });
+        for_each_edge(|env, n, code| {
+            if (-256..0).contains(&n) {
+                let is_right = format!("(= (* (expt 2 {code}) (expt 2 {})) 1)", -n);
+                assert_eq!(eval(env, &is_right), "#t");
+            }
+        });
+    }
+
+    #[test]
+    fn a_zero_is_the_imaginary_part_with_a_plus() {
+        for_each_edge(|env, n, code| {
+            let sign = if n < 0 { "" } else { "+" };
+            let printed = eval(env, &format!("(make-rectangular 2 {code})"));
+            if n == 0 {
+                assert_eq!(printed, "2");
+                assert_eq!(
+                    format!("{}", ComplexNumber::new(2.into(), 0.into())),
+                    "2+0i"
+                );
+                assert_eq!(
+                    format!("{}", ComplexNumber::new((-4).into(), 0.into()).sqrt()),
+                    "0+2.0i"
+                );
+                assert_eq!(eval(env, "(make-rectangular 2 0.0)"), "2+0.0i");
+                assert_eq!(eval(env, "(sqrt (make-rectangular -4 0.0))"), "0+2.0i");
+            } else {
+                assert_eq!(printed, format!("2{sign}{n}i"));
+            }
+        });
+    }
+
+    #[test]
+    fn each_negation_of_the_least_fixnum_is_right() {
+        let expected = Integer::from(1u64 << 63);
+        for negated in [
+            -SimpleNumber::from(i64::MIN),
+            -&SimpleNumber::from(i64::MIN),
+        ] {
+            assert!(Integer::try_from(negated).unwrap() == expected);
+        }
+    }
+
+    #[test]
+    fn eqv_compares_float_bits_with_equal_nans_and_rejects_mixed_exactness() {
+        let eqv_hash = |n: &Number| {
+            let mut hasher = DefaultHasher::new();
+            n.eqv_hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let pos_zero = Number::from(0.0);
+        let neg_zero = Number::from(-0.0);
+        assert!(!pos_zero.eqv(&neg_zero));
+        assert!(pos_zero.eqv(&pos_zero));
+        assert!(neg_zero.eqv(&neg_zero));
+
+        let nan_a = Number::from(f64::from_bits(0x7ff8_0000_0000_0001));
+        let nan_b = Number::from(f64::from_bits(0xfff8_0000_0000_0002));
+        assert!(nan_a.eqv(&nan_b));
+        assert_eq!(eqv_hash(&nan_a), eqv_hash(&nan_b));
+
+        let env = TopLevelEnvironment::new_repl();
+        env.eval(true, "(import (rnrs))").unwrap();
+        for (expr, expected) in [
+            ("(eqv? 0.0 -0.0)", "#f"),
+            ("(eqv? 0.0 0.0)", "#t"),
+            ("(eqv? -0.0 -0.0)", "#t"),
+            ("(eqv? +nan.0 (- +nan.0))", "#t"),
+            ("(eqv? 0 0.0)", "#f"),
+            ("(eqv? 1 1.0)", "#f"),
+            ("(eqv? 1/2 0.5)", "#f"),
+            ("(eqv? (expt 2 100) (inexact (expt 2 100)))", "#f"),
+        ] {
+            assert_eq!(eval(&env, expr), expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn complex_with_exact_zero_imag_collapses_to_real() {
+        let env = TopLevelEnvironment::new_repl();
+        env.eval(
+            true,
+            "(import (rnrs))
+             (define (eqv-matches? a b)
+               (let ((t (make-eqv-hashtable)))
+                 (hashtable-set! t a #t)
+                 (hashtable-ref t b #f)))",
+        )
+        .unwrap();
+        for expr in [
+            "(real? (make-rectangular 3 0))",
+            "(eqv? (make-rectangular 3 0) 3)",
+            "(eqv-matches? (make-rectangular 3 0) 3)",
+            "(real? (make-rectangular 3.0 0))",
+            "(eqv? (make-rectangular 3.0 0) 3.0)",
+            "(eqv-matches? (make-rectangular 3.0 0) 3.0)",
+            "(real? (make-rectangular +nan.0 0))",
+            "(eqv? (make-rectangular +nan.0 0) +nan.0)",
+            "(real? 3+0i)",
+            "(eqv? 3+0i 3)",
+            "(real? 3.0+0i)",
+            "(eqv? 3.0+0i 3.0)",
+            "(real? (+ 1+1i 1-1i))",
+            "(eqv? (+ 1+1i 1-1i) 2)",
+        ] {
+            assert_eq!(eval(&env, expr), "#t", "{expr}");
+        }
+        for expr in [
+            "(real? (make-rectangular 3.0 0.0))",
+            "(eqv? (make-rectangular 3.0 0.0) 3.0)",
+            "(real? 3.0+0.0i)",
+            "(eqv? 3.0+0.0i 3.0)",
+            "(real? (make-rectangular 3 0.0))",
+            "(eqv? (make-rectangular 3 0.0) 3)",
+            "(eqv? 3.0+0.0i 3.0-0.0i)",
+        ] {
+            assert_eq!(eval(&env, expr), "#f", "{expr}");
+        }
+    }
+
+    #[test]
+    fn exact_expt_bounds_large_results_and_handles_unit_bases() {
+        let env = TopLevelEnvironment::new_repl();
+        env.eval(true, "(import (rnrs))").unwrap();
+        for expr in [
+            "(expt 1/2 (expt 2 60))",
+            "(expt 1/2 (- (expt 2 60)))",
+            "(expt 1/2 (expt 2 100))",
+            "(expt 1/2 (- (expt 2 100)))",
+            "(expt 2 (expt 2 60))",
+            "(expt 2 (- (expt 2 60)))",
+            "(expt 2 (expt 2 100))",
+            "(expt 2 (- (expt 2 100)))",
+            "(expt -2 (expt 2 60))",
+            "(expt -2 (- (expt 2 60)))",
+            "(expt -2 (expt 2 100))",
+            "(expt -2 (- (expt 2 100)))",
+            "(expt (expt 2 100) (expt 2 20))",
+            "(expt (expt 2 100) (- (expt 2 20)))",
+            "(expt (expt 2 100) (expt 2 100))",
+            "(expt (expt 2 100) (- (expt 2 100)))",
+        ] {
+            assert!(env.eval(true, expr).is_err(), "{expr}");
+        }
+        for (expr, expected) in [
+            ("(expt 1 (expt 2 100))", "1"),
+            ("(expt 1 (- (expt 2 100)))", "1"),
+            ("(expt -1 (expt 2 100))", "1"),
+            ("(expt -1 (+ 1 (expt 2 100)))", "-1"),
+            ("(expt -1 (- (expt 2 100)))", "1"),
+            ("(expt -1 (- (+ 1 (expt 2 100))))", "-1"),
+            ("(expt 1/2 10)", "1/1024"),
+            ("(expt 1/2 -10)", "1024"),
+        ] {
+            assert_eq!(eval(&env, expr), expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn exact_integer_sqrt_rejects_negative_integers() {
+        let env = TopLevelEnvironment::new_repl();
+        env.eval(true, "(import (rnrs))").unwrap();
+        assert!(env.eval(true, "(exact-integer-sqrt -1)").is_err());
+        assert!(
+            env.eval(true, "(exact-integer-sqrt (- (expt 2 100)))")
+                .is_err()
+        );
+        assert_eq!(
+            eval(
+                &env,
+                "(call-with-values (lambda () (exact-integer-sqrt 0)) list)"
+            ),
+            "(0 0)"
+        );
+        assert_eq!(
+            eval(
+                &env,
+                "(call-with-values (lambda () (exact-integer-sqrt 11)) list)"
+            ),
+            "(3 2)"
+        );
+    }
+
+    #[test]
+    fn imag_part_magnitude_and_zero_pow_nan_match_r6rs() {
+        let env = TopLevelEnvironment::new_repl();
+        env.eval(true, "(import (rnrs))").unwrap();
+        for (expr, expected) in [
+            ("(imag-part 3)", "0"),
+            ("(imag-part 3.0)", "0"),
+            ("(imag-part 3+0i)", "0"),
+            ("(imag-part (make-rectangular 3 0))", "0"),
+            ("(exact? (imag-part 3.0))", "#t"),
+            ("(exact? (imag-part 3+0i))", "#t"),
+            ("(magnitude -3)", "3"),
+            ("(magnitude -3+0i)", "3"),
+            ("(magnitude (make-rectangular -3 0))", "3"),
+            ("(magnitude -3.0)", "3.0"),
+            ("(eqv? (magnitude -0.0) 0.0)", "#t"),
+            ("(nan? (expt 0 +nan.0))", "#t"),
+            ("(nan? (expt 0 (- +nan.0)))", "#t"),
+            ("(nan? (expt 0.0 +nan.0))", "#t"),
+        ] {
+            assert_eq!(eval(&env, expr), expected, "{expr}");
         }
     }
 }
