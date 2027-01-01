@@ -1,12 +1,13 @@
 //! Lists that are longer than the stack of a thread permits to recurse along.
 
-use scheme_rs::{env::TopLevelEnvironment, value::Value};
+use scheme_rs::{env::TopLevelEnvironment, runtime::Runtime, value::Value};
 use scheme_rs_macros::{maybe_async, maybe_await};
 
 /// Checks that each of `cases` gives `#t`.
 #[maybe_async]
 fn check(cases: &[&str]) {
     let env = TopLevelEnvironment::new_repl();
+    let m = &mut Runtime::handle().mutator();
     let setup = "(import (rnrs) (rnrs mutable-pairs))
         (define (list-of n end) (if (= n 0) end (list-of (- n 1) (cons 1 end))))
         (define (nest-vec n x) (if (= n 0) x (nest-vec (- n 1) (vector x))))
@@ -17,24 +18,24 @@ fn check(cases: &[&str]) {
             (let loop ((last copy))
               (if (null? (cdr last)) (set-cdr! last copy) (loop (cdr last))))
             copy))";
-    maybe_await!(env.eval(true, setup)).unwrap();
+    maybe_await!(env.eval(m, true, setup)).unwrap();
     for case in cases {
-        let result = maybe_await!(env.eval(true, case)).unwrap();
-        assert_eq!(result[0], Value::from(true), "{case}");
+        let result = maybe_await!(env.eval(m, true, case)).unwrap();
+        m.enter(|scope| assert_eq!(result[0].read(scope), Value::immediate_from(true), "{case}"));
     }
 }
 
 #[maybe_async]
-#[cfg_attr(feature = "async", ::tokio::test)]
 #[cfg_attr(not(feature = "async"), test)]
+#[cfg_attr(feature = "async", tokio::test)]
 fn equal_constants_in_compiled_code() {
     let list = format!("'({})", "1 ".repeat(100_000));
     maybe_await!(check(&[&format!("(equal? {list} {list})")]));
 }
 
 #[maybe_async]
-#[cfg_attr(feature = "async", ::tokio::test)]
 #[cfg_attr(not(feature = "async"), test)]
+#[cfg_attr(feature = "async", tokio::test)]
 fn equal_on_long_lists() {
     maybe_await!(check(&[
         "(equal? (list-of 100000 '()) (list-of 100000 '()))",
@@ -45,8 +46,8 @@ fn equal_on_long_lists() {
 }
 
 #[maybe_async]
-#[cfg_attr(feature = "async", ::tokio::test)]
 #[cfg_attr(not(feature = "async"), test)]
+#[cfg_attr(feature = "async", tokio::test)]
 fn equal_on_cyclic_lists() {
     maybe_await!(check(&[
         "(equal? (cycle 1) (cycle 1))",
@@ -69,8 +70,8 @@ fn equal_on_cyclic_lists() {
 }
 
 #[maybe_async]
-#[cfg_attr(feature = "async", ::tokio::test)]
 #[cfg_attr(not(feature = "async"), test)]
+#[cfg_attr(feature = "async", tokio::test)]
 fn equal_hash_of_long_lists() {
     maybe_await!(check(&[
         "(= (equal-hash (list-of 100000 '())) (equal-hash (list-of 100000 '())))",
@@ -80,8 +81,8 @@ fn equal_hash_of_long_lists() {
 }
 
 #[maybe_async]
-#[cfg_attr(feature = "async", ::tokio::test)]
 #[cfg_attr(not(feature = "async"), test)]
+#[cfg_attr(feature = "async", tokio::test)]
 fn equal_and_equal_hash_on_deeply_nested_values() {
     maybe_await!(check(&[
         "(equal? (nest-vec 50000 1) (nest-vec 50000 1))",
