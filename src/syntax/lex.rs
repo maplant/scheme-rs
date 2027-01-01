@@ -13,22 +13,20 @@ use futures::future::BoxFuture;
 use crate::{
     exceptions::Exception,
     num::{self, SimpleNumber},
-    ports::{PortData, PortInfo},
+    ports::Session,
 };
 
 pub struct Lexer<'a> {
-    port_data: &'a mut PortData,
-    port_info: &'a PortInfo,
+    pub(super) session: Session<'a>,
     pos: usize,
     buff: Vec<char>,
     curr_span: Span,
 }
 
 impl<'a> Lexer<'a> {
-    pub(crate) fn new(port_data: &'a mut PortData, port_info: &'a PortInfo, span: Span) -> Self {
+    pub(crate) fn new(session: Session<'a>, span: Span) -> Self {
         Self {
-            port_data,
-            port_info,
+            session,
             pos: 0,
             buff: Vec::new(),
             curr_span: span,
@@ -50,12 +48,12 @@ impl<'a> Lexer<'a> {
             return Ok(Some(self.buff[self.pos]));
         }
         while self.buff.len() < self.pos {
-            let Some(chr) = maybe_await!(self.port_data.read_char(self.port_info))? else {
+            let Some(chr) = maybe_await!(self.session.get_char())? else {
                 return Ok(None);
             };
             self.buff.push(chr);
         }
-        maybe_await!(self.port_data.peekn_chars(self.port_info, 0))
+        Ok(maybe_await!(self.session.peekn_chars(0))?)
     }
 
     #[maybe_async]
@@ -121,10 +119,7 @@ impl<'a> Lexer<'a> {
     fn consume_chars(&mut self) -> Result<(), Exception> {
         // Consume all the characters we need to
         if self.pos > self.buff.len() {
-            maybe_await!(
-                self.port_data
-                    .consume_chars(self.port_info, self.pos - self.buff.len())
-            )?;
+            maybe_await!(self.session.consume_chars(self.pos - self.buff.len()))?;
         }
         self.pos = 0;
         self.buff.clear();

@@ -7,9 +7,9 @@ use indexmap::IndexSet;
 use crate::{
     exceptions::Exception,
     fmt::Formatter,
-    gc::Trace,
+    gc::{GcScope, Trace},
     lists::List,
-    proc::{Application, Args, ContBarrier, FuncPtr, Procedure},
+    proc::{Application, Execution, FuncPtr, Procedure},
     records::{Embeddable, Embedded, Record},
     registry::define,
     symbols::Symbol,
@@ -31,14 +31,14 @@ impl EnumerationType {
 }
 
 #[derive(Trace, Embeddable)]
-#[scheme(name = "enum-set", sealed = true, opaque = true, fmt = Self::fmt)]
-pub struct EnumerationSet {
-    enum_type: Embedded<EnumerationType>,
+#[scheme(name = "enum-set", sealed = true, opaque = true, fmt = EnumerationSet::fmt)]
+pub struct EnumerationSet<'gc> {
+    enum_type: Embedded<'gc, EnumerationType>,
     set: IndexSet<Symbol>,
 }
 
-impl EnumerationSet {
-    fn fmt(&self, _record: &Record, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'gc> EnumerationSet<'gc> {
+    fn fmt(&self, _record: &Record<'gc>, f: &mut Formatter<'gc, '_>) -> fmt::Result {
         write!(f, "#<enum-set")?;
         for sym in &self.set {
             write!(f, " {sym}")?;
@@ -47,9 +47,9 @@ impl EnumerationSet {
     }
 }
 
-impl EnumerationSet {
+impl<'gc> EnumerationSet<'gc> {
     pub fn new(
-        enum_type: &Embedded<EnumerationType>,
+        enum_type: &Embedded<'gc, EnumerationType>,
         set: impl IntoIterator<Item = Symbol>,
     ) -> Self {
         Self {
@@ -58,7 +58,7 @@ impl EnumerationSet {
         }
     }
 
-    pub fn type_check(&self, ty: &Embedded<EnumerationType>) -> Result<(), Exception> {
+    pub fn type_check(&self, ty: &Embedded<'gc, EnumerationType>) -> Result<(), Exception> {
         if !Embedded::ptr_eq(&self.enum_type, ty) {
             Err(Exception::error("wrong enumeration type"))
         } else {
@@ -73,44 +73,61 @@ impl EnumerationSet {
 }
 
 #[define(name = "make-enumeration", lib = "(rnrs enums (6))")]
-pub fn make_enumeration(symbols: List) -> Result<EnumerationSet, Exception> {
+pub fn make_enumeration<'gc>(
+    scope: &GcScope<'gc>,
+    symbols: List<'gc>,
+) -> Result<Embedded<'gc, EnumerationSet<'static>>, Exception> {
     let symbols = symbols
         .into_iter()
         .map(|item| item.try_to())
         .collect::<Result<IndexSet<Symbol>, Exception>>()?;
-    Ok(EnumerationSet {
-        set: symbols.clone(),
-        enum_type: Embedded::new(EnumerationType { symbols }),
-    })
+    Ok(Embedded::new(
+        scope,
+        EnumerationSet {
+            set: symbols.clone(),
+            enum_type: Embedded::new(scope, EnumerationType { symbols }),
+        },
+    ))
 }
 
 #[define(name = "enum-set-universe", lib = "(rnrs enums (6))")]
-pub fn enum_set_universe(enum_set: Embedded<EnumerationSet>) -> EnumerationSet {
-    EnumerationSet {
-        enum_type: Embedded::new(EnumerationType {
-            symbols: enum_set.enum_type.symbols.clone(),
-        }),
-        set: enum_set.enum_type.symbols.clone(),
-    }
+pub fn enum_set_universe<'gc>(
+    scope: &GcScope<'gc>,
+    enum_set: Embedded<'gc, EnumerationSet<'static>>,
+) -> Embedded<'gc, EnumerationSet<'static>> {
+    Embedded::new(
+        scope,
+        EnumerationSet {
+            enum_type: Embedded::new(
+                scope,
+                EnumerationType {
+                    symbols: enum_set.enum_type.symbols.clone(),
+                },
+            ),
+            set: enum_set.enum_type.symbols.clone(),
+        },
+    )
 }
 
 #[define(name = "enum-set-constructor", lib = "(rnrs enums (6))")]
-pub fn enum_set_constructor(
-    enum_set: Embedded<EnumerationSet>,
-    barrier: &mut ContBarrier,
-) -> Result<Application, Exception> {
+pub fn enum_set_constructor<'gc>(
+    enum_set: Embedded<'gc, EnumerationSet<'static>>,
+    exec: &mut Execution<'gc>,
+) -> Result<Application<'gc>, Exception> {
+    let scope = &exec.scope();
     let set = enum_set;
     let universe = Value::from(set.enum_type.clone());
-    let constructor = Procedure::new([universe], FuncPtr::Bridge(enum_set_constructor_fn));
-    Ok(barrier.call_cont(Args::pack([Value::from(constructor)])))
+    let constructor = Procedure::new(scope, [universe], FuncPtr::Bridge(enum_set_constructor_fn));
+    Ok(exec.call_cont([Value::from(constructor)]))
 }
 
 #[define]
-fn enum_set_constructor_fn(
-    #[env] enum_type: Embedded<EnumerationType>,
-    symbols: List,
-    barrier: &mut ContBarrier,
-) -> Result<Application, Exception> {
+fn enum_set_constructor_fn<'gc>(
+    #[env] enum_type: Embedded<'gc, EnumerationType>,
+    symbols: List<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Result<Application<'gc>, Exception> {
+    let scope = &exec.scope();
     let set = symbols
         .into_iter()
         .map(|symbol| {
@@ -124,12 +141,15 @@ fn enum_set_constructor_fn(
             }
         })
         .collect::<Result<IndexSet<_>, _>>()?;
-    let enum_set = EnumerationSet { enum_type, set };
-    Ok(barrier.call_cont(Args::pack([Value::from(enum_set)])))
+    let enum_set = Embedded::new(scope, EnumerationSet { enum_type, set });
+    Ok(exec.call_cont([Value::from(enum_set)]))
 }
 
 #[define(name = "enum-set->list", lib = "(rnrs enums (6))")]
-pub fn enum_set_to_list(enum_set: Embedded<EnumerationSet>) -> List {
+pub fn enum_set_to_list<'gc>(
+    enum_set: Embedded<'gc, EnumerationSet<'static>>,
+    scope: &GcScope<'gc>,
+) -> List<'gc> {
     let mut set = enum_set
         .set
         .iter()
@@ -139,18 +159,22 @@ pub fn enum_set_to_list(enum_set: Embedded<EnumerationSet>) -> List {
         })
         .collect::<Vec<_>>();
     set.sort_by_key(|(idx, _)| *idx);
-    set.into_iter().map(|(_, sym)| sym).collect()
+    let symbols = set.into_iter().map(|(_, sym)| Value::immediate_from(sym));
+    List::new(scope, symbols.collect())
 }
 
 #[define(name = "enum-set-member?", lib = "(rnrs enums (6))")]
-pub fn enum_set_member_pred(symbol: Symbol, enum_set: Embedded<EnumerationSet>) -> bool {
+pub fn enum_set_member_pred<'gc>(
+    symbol: Symbol,
+    enum_set: Embedded<'gc, EnumerationSet<'static>>,
+) -> bool {
     enum_set.set.contains(&symbol)
 }
 
 #[define(name = "enum-set-subset?", lib = "(rnrs enums (6))")]
-pub fn enum_set_subset_pred(
-    enum_set1: Embedded<EnumerationSet>,
-    enum_set2: Embedded<EnumerationSet>,
+pub fn enum_set_subset_pred<'gc>(
+    enum_set1: Embedded<'gc, EnumerationSet<'static>>,
+    enum_set2: Embedded<'gc, EnumerationSet<'static>>,
 ) -> bool {
     enum_set1
         .enum_type
@@ -160,18 +184,19 @@ pub fn enum_set_subset_pred(
 }
 
 #[define(name = "enum-set=?", lib = "(rnrs enums (6))")]
-pub fn enum_set_equal(
-    enum_set1: Embedded<EnumerationSet>,
-    enum_set2: Embedded<EnumerationSet>,
+pub fn enum_set_equal<'gc>(
+    enum_set1: Embedded<'gc, EnumerationSet<'static>>,
+    enum_set2: Embedded<'gc, EnumerationSet<'static>>,
 ) -> bool {
     enum_set1.enum_type.symbols == enum_set2.enum_type.symbols && enum_set1.set == enum_set2.set
 }
 
 #[define(name = "enum-set-union", lib = "(rnrs enums (6))")]
-pub fn enum_set_union(
-    enum_set1: Embedded<EnumerationSet>,
-    enum_set2: Embedded<EnumerationSet>,
-) -> Result<EnumerationSet, Exception> {
+pub fn enum_set_union<'gc>(
+    scope: &GcScope<'gc>,
+    enum_set1: Embedded<'gc, EnumerationSet<'static>>,
+    enum_set2: Embedded<'gc, EnumerationSet<'static>>,
+) -> Result<Embedded<'gc, EnumerationSet<'static>>, Exception> {
     if !Embedded::ptr_eq(&enum_set1.enum_type, &enum_set2.enum_type) {
         return Err(Exception::error("enum sets must be of the same enum type"));
     }
@@ -180,17 +205,21 @@ pub fn enum_set_union(
         .union(&enum_set2.set)
         .copied()
         .collect::<IndexSet<_>>();
-    Ok(EnumerationSet {
-        enum_type: enum_set1.enum_type.clone(),
-        set: union,
-    })
+    Ok(Embedded::new(
+        scope,
+        EnumerationSet {
+            enum_type: enum_set1.enum_type.clone(),
+            set: union,
+        },
+    ))
 }
 
 #[define(name = "enum-set-intersection", lib = "(rnrs enums (6))")]
-pub fn enum_set_intersection(
-    enum_set1: Embedded<EnumerationSet>,
-    enum_set2: Embedded<EnumerationSet>,
-) -> Result<EnumerationSet, Exception> {
+pub fn enum_set_intersection<'gc>(
+    scope: &GcScope<'gc>,
+    enum_set1: Embedded<'gc, EnumerationSet<'static>>,
+    enum_set2: Embedded<'gc, EnumerationSet<'static>>,
+) -> Result<Embedded<'gc, EnumerationSet<'static>>, Exception> {
     if !Embedded::ptr_eq(&enum_set1.enum_type, &enum_set2.enum_type) {
         return Err(Exception::error("enum sets must be of the same enum type"));
     }
@@ -199,17 +228,21 @@ pub fn enum_set_intersection(
         .intersection(&enum_set2.set)
         .copied()
         .collect::<IndexSet<_>>();
-    Ok(EnumerationSet {
-        enum_type: enum_set1.enum_type.clone(),
-        set: intersection,
-    })
+    Ok(Embedded::new(
+        scope,
+        EnumerationSet {
+            enum_type: enum_set1.enum_type.clone(),
+            set: intersection,
+        },
+    ))
 }
 
 #[define(name = "enum-set-difference", lib = "(rnrs enums (6))")]
-pub fn enum_set_difference(
-    enum_set1: Embedded<EnumerationSet>,
-    enum_set2: Embedded<EnumerationSet>,
-) -> Result<EnumerationSet, Exception> {
+pub fn enum_set_difference<'gc>(
+    scope: &GcScope<'gc>,
+    enum_set1: Embedded<'gc, EnumerationSet<'static>>,
+    enum_set2: Embedded<'gc, EnumerationSet<'static>>,
+) -> Result<Embedded<'gc, EnumerationSet<'static>>, Exception> {
     if !Embedded::ptr_eq(&enum_set1.enum_type, &enum_set2.enum_type) {
         return Err(Exception::error("enum sets must be of the same enum type"));
     }
@@ -218,39 +251,52 @@ pub fn enum_set_difference(
         .difference(&enum_set2.set)
         .copied()
         .collect::<IndexSet<_>>();
-    Ok(EnumerationSet {
-        enum_type: enum_set1.enum_type.clone(),
-        set: difference,
-    })
+    Ok(Embedded::new(
+        scope,
+        EnumerationSet {
+            enum_type: enum_set1.enum_type.clone(),
+            set: difference,
+        },
+    ))
 }
 
 #[define(name = "enum-set-complement", lib = "(rnrs enums (6))")]
-pub fn enum_set_complement(enum_set: Embedded<EnumerationSet>) -> EnumerationSet {
+pub fn enum_set_complement<'gc>(
+    scope: &GcScope<'gc>,
+    enum_set: Embedded<'gc, EnumerationSet<'static>>,
+) -> Embedded<'gc, EnumerationSet<'static>> {
     let complement = enum_set
         .enum_type
         .symbols
         .difference(&enum_set.set)
         .copied()
         .collect::<IndexSet<_>>();
-    EnumerationSet {
-        enum_type: enum_set.enum_type.clone(),
-        set: complement,
-    }
+    Embedded::new(
+        scope,
+        EnumerationSet {
+            enum_type: enum_set.enum_type.clone(),
+            set: complement,
+        },
+    )
 }
 
 #[define(name = "enum-set-projection", lib = "(rnrs enums (6))")]
-pub fn enum_set_projection(
-    enum_set1: Embedded<EnumerationSet>,
-    enum_set2: Embedded<EnumerationSet>,
-) -> EnumerationSet {
+pub fn enum_set_projection<'gc>(
+    scope: &GcScope<'gc>,
+    enum_set1: Embedded<'gc, EnumerationSet<'static>>,
+    enum_set2: Embedded<'gc, EnumerationSet<'static>>,
+) -> Embedded<'gc, EnumerationSet<'static>> {
     let projection = enum_set1
         .set
         .iter()
         .filter(|sym| enum_set2.enum_type.symbols.contains(*sym))
         .copied()
         .collect::<IndexSet<_>>();
-    EnumerationSet {
-        enum_type: enum_set2.enum_type.clone(),
-        set: projection,
-    }
+    Embedded::new(
+        scope,
+        EnumerationSet {
+            enum_type: enum_set2.enum_type.clone(),
+            set: projection,
+        },
+    )
 }

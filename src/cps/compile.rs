@@ -13,27 +13,33 @@ use crate::{
     },
     exceptions::Exception,
     expand::{ExpansionCombiner, SyntaxRule},
+    gc::{GcScope, Mutator, RootedValue},
     runtime::Runtime,
     value::Value as RuntimeValue,
 };
 use indexmap::IndexSet;
 use scheme_rs_macros::{maybe_async, maybe_await};
+use std::cell::RefCell;
 
-pub(crate) struct Compiler {
+pub(crate) struct Compiler<'m> {
+    mutator: RefCell<&'m mut Mutator>,
     needs_cell: HashSet<Local>,
 }
 
-impl Compiler {
-    pub fn new(needs_cell: HashSet<Local>) -> Self {
-        Self { needs_cell }
+impl<'m> Compiler<'m> {
+    pub fn new(mutator: &'m mut Mutator, needs_cell: HashSet<Local>) -> Self {
+        Self {
+            mutator: RefCell::new(mutator),
+            needs_cell,
+        }
     }
 
-    #[maybe_async]
-    pub fn compile(
-        self,
-        runtime: Runtime,
-        expr: &impl Compile,
-    ) -> Result<Vec<RuntimeValue>, Exception> {
+    fn constant(&self, value: impl for<'gc> FnOnce(&GcScope<'gc>) -> RuntimeValue<'gc>) -> Value {
+        let mut mutator = self.mutator.borrow_mut();
+        mutator.enter(|scope| Value::constant(scope, value(scope)))
+    }
+
+    pub fn compile(self, expr: &impl Compile) -> Result<Cps, Exception> {
         let k = Local::gensym();
         let result = Local::gensym();
         let cps = Cps::new(Inst::Fix(
@@ -49,7 +55,9 @@ impl Compiler {
         ));
 
         // Perform beta and eta reduction on the CPS:
-        let reduced = cps.vals_to_cells(&self.needs_cell).reduce();
+        let reduced = cps
+            .vals_to_cells(&self.needs_cell)
+            .reduce(self.mutator.into_inner());
 
         // Check if there are any remaining free variables, signaling a phase
         // error. Also needed for our escape analysis.
@@ -65,10 +73,19 @@ impl Compiler {
         let escaping = Escaping::find_escaping(&reduced, &lambda_bindings, &free_vars);
         let dominators = Dominators::find_dominators(&reduced, lambda_bindings);
         // Contification makes free_vars no longer valid
-        let contified = reduced.contify(&escaping, &dominators);
-
-        maybe_await!(runtime.compile_expr(contified))
+        Ok(reduced.contify(&escaping, &dominators))
     }
+}
+
+/// Compiles and runs `expr`.
+#[maybe_async]
+pub(crate) fn evaluate(
+    m: &mut Mutator,
+    needs_cell: HashSet<Local>,
+    expr: &impl Compile,
+) -> Result<Vec<RootedValue>, Exception> {
+    let cps = Compiler::new(m, needs_cell).compile(expr)?;
+    maybe_await!(Runtime::handle().compile_expr(m, cps))
 }
 
 pub trait Compile {
@@ -304,7 +321,7 @@ impl Compile for Expression {
             Self::SyntaxQuote(sq) => sq.compile(ctxt, meta_cont),
             Self::SyntaxCase(sc) => sc.compile(ctxt, meta_cont),
             Self::Set(set) => set.compile(ctxt, meta_cont),
-            Self::Undefined => compile_undefined(meta_cont),
+            Self::Undefined => compile_undefined(ctxt, meta_cont),
             Self::Vector(vec) => vec.compile(ctxt, meta_cont),
         }
     }
@@ -382,7 +399,7 @@ impl Compile for [Expression] {
     }
 }
 
-fn compile_undefined(meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
+fn compile_undefined(ctxt: &Compiler, meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
     let k1 = Local::gensym();
     let k2 = Local::gensym();
     Cps::new(Inst::Fix(
@@ -390,7 +407,7 @@ fn compile_undefined(meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
             args: LambdaArgs::new(vec![k2], false, None),
             body: Cps::new(Inst::App(
                 Value::from(k2),
-                vec![Value::from(RuntimeValue::undefined())],
+                vec![ctxt.constant(|_| RuntimeValue::undefined())],
             )),
             val: k1,
             span: None,
@@ -399,14 +416,14 @@ fn compile_undefined(meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
     ))
 }
 
-impl Compile for RuntimeValue {
+impl Compile for RootedValue {
     fn compile(&self, _ctxt: &Compiler, meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
         let k1 = Local::gensym();
         let k2 = Local::gensym();
         Cps::new(Inst::Fix(
             vec![LambdaBinding {
                 args: LambdaArgs::new(vec![k2], false, None),
-                body: Cps::new(Inst::App(Value::from(k2), vec![Value::from(self.clone())])),
+                body: Cps::new(Inst::App(Value::from(k2), vec![Value::Const(self.clone())])),
                 val: k1,
                 span: None,
             }],
@@ -449,35 +466,27 @@ fn compile_apply(
         vec![LambdaBinding {
             args: LambdaArgs::new(vec![k2], false, None),
             body: {
-                let maybe_proc = operator.to_immutable_proc();
-                if let Some(proc) = &maybe_proc
-                    && let Some(primop) = proc.to_primop()
-                    && primop.info().matches_args(args.len())
-                {
-                    compile_primop(ctxt, Value::from(k2), primop, Vec::new(), args)
-                } else if let Some(proc) = maybe_proc
-                    && let Some(known) = proc.to_known()
-                    && known.matches_args(args.len())
-                {
-                    compile_primop(
-                        ctxt,
-                        Value::from(k2),
-                        PrimOp::CallKnown,
-                        vec![Value::from(RuntimeValue::from(proc))],
-                        args,
-                    )
+                let known = ctxt.mutator.borrow_mut().enter(|scope| {
+                    let proc = operator.to_immutable_proc(scope)?;
+                    if let Some(primop) = proc.to_primop()
+                        && primop.info().matches_args(args.len())
+                    {
+                        Some((primop, Vec::new()))
+                    } else if let Some(known) = proc.to_known()
+                        && known.matches_args(args.len())
+                    {
+                        let proc = Value::constant(scope, RuntimeValue::from(proc));
+                        Some((PrimOp::CallKnown, vec![proc]))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((primop, collected_args)) = known {
+                    compile_primop(ctxt, Value::from(k2), primop, collected_args, args)
                 } else {
                     #[cfg(feature = "continuation-marks")]
-                    let frame = if let Expression::Var(var) = operator
-                        && let Some(sym) = var.symbol()
-                    {
-                        Some(Syntax::Identifier {
-                            ident: Identifier {
-                                sym,
-                                scopes: BTreeSet::new(),
-                            },
-                            span: span.clone(),
-                        })
+                    let frame = if let Expression::Var(var) = operator {
+                        var.symbol()
                     } else {
                         None
                     };
@@ -491,7 +500,7 @@ fn compile_apply(
                                     vec![Value::from(k2)],
                                     args,
                                     #[cfg(feature = "continuation-marks")]
-                                    frame.clone(),
+                                    frame,
                                     #[cfg(feature = "continuation-marks")]
                                     span.clone(),
                                 ),
@@ -515,7 +524,7 @@ fn compile_apply_args(
     op: Value,
     mut collected_args: Vec<Value>,
     remaining_args: &[Expression],
-    #[cfg(feature = "continuation-marks")] frame: Option<Syntax>,
+    #[cfg(feature = "continuation-marks")] frame: Option<Symbol>,
     #[cfg(feature = "continuation-marks")] span: Span,
 ) -> Cps {
     let (arg, tail) = match remaining_args {
@@ -523,12 +532,24 @@ fn compile_apply_args(
         [] => {
             let frame = frame.map_or_else(
                 || Value::from(Local::gensym()),
-                |frame| Value::from(RuntimeValue::from(frame)),
+                |sym| {
+                    let span = span.clone();
+                    ctxt.constant(move |scope| {
+                        RuntimeValue::from(Syntax::from_ident(
+                            scope,
+                            Identifier {
+                                sym,
+                                scopes: BTreeSet::new(),
+                            },
+                            span,
+                        ))
+                    })
+                },
             );
             let app = Cps::new(Inst::PrimOp(
                 PrimOp::SetContinuationMark,
                 vec![
-                    Value::from(RuntimeValue::from(Symbol::intern("trace"))),
+                    ctxt.constant(|_| RuntimeValue::immediate_from(Symbol::intern("trace"))),
                     frame.clone(),
                 ],
                 Box::new(Cps::new(Inst::App(op.clone(), collected_args))),
@@ -537,7 +558,7 @@ fn compile_apply_args(
                 Cps::with_dest(
                     Inst::PrimOp(
                         PrimOp::GetFrame,
-                        vec![op, Value::from(RuntimeValue::from(span))],
+                        vec![op, ctxt.constant(|scope| RuntimeValue::new(scope, span))],
                         Box::new(app),
                     ),
                     frame,
@@ -671,7 +692,7 @@ impl Compile for And {
                     args: LambdaArgs::new(vec![k1], false, None),
                     body: Cps::new(Inst::App(
                         Value::from(k1),
-                        vec![Value::from(RuntimeValue::from(true))],
+                        vec![ctxt.constant(|_| RuntimeValue::immediate_from(true))],
                     )),
                     val: k2,
                     span: None,
@@ -690,7 +711,9 @@ fn compile_and(
     meta_cont: &mut dyn FnMut(Value) -> Cps,
 ) -> Cps {
     let (expr, tail) = match exprs {
-        [] => return meta_cont(Value::from(RuntimeValue::from(true))),
+        [] => {
+            return meta_cont(ctxt.constant(|_| RuntimeValue::immediate_from(true)));
+        }
         [expr] => (expr, None),
         [expr, tail @ ..] => (expr, Some(tail)),
     };
@@ -715,7 +738,7 @@ fn compile_and(
                                 })),
                                 Box::new(Cps::new(Inst::App(
                                     Value::from(k1),
-                                    vec![Value::from(RuntimeValue::from(false))],
+                                    vec![ctxt.constant(|_| RuntimeValue::immediate_from(false))],
                                 ))),
                             )),
                             val: k3,
@@ -742,7 +765,7 @@ impl Compile for Or {
                     args: LambdaArgs::new(vec![k1], false, None),
                     body: Cps::new(Inst::App(
                         Value::from(k1),
-                        vec![Value::from(RuntimeValue::from(false))],
+                        vec![ctxt.constant(|_| RuntimeValue::immediate_from(false))],
                     )),
                     val: k2,
                     span: None,
@@ -761,7 +784,9 @@ fn compile_or(
     meta_cont: &mut dyn FnMut(Value) -> Cps,
 ) -> Cps {
     let (expr, tail) = match exprs {
-        [] => return meta_cont(Value::from(RuntimeValue::from(false))),
+        [] => {
+            return meta_cont(ctxt.constant(|_| RuntimeValue::immediate_from(false)));
+        }
         [expr] => (expr, None),
         [expr, tail @ ..] => (expr, Some(tail)),
     };
@@ -856,7 +881,7 @@ impl Compile for Quote {
                 args: LambdaArgs::new(vec![k2], false, None),
                 body: Cps::new(Inst::App(
                     Value::from(k2),
-                    vec![Value::from(self.val.clone())],
+                    vec![Value::Const(self.val.clone())],
                 )),
                 val: k1,
                 span: None,
@@ -867,7 +892,7 @@ impl Compile for Quote {
 }
 
 impl Compile for SyntaxQuote {
-    fn compile(&self, _ctxt: &Compiler, meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
+    fn compile(&self, ctxt: &Compiler, meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
         let k1 = Local::gensym();
         let k2 = Local::gensym();
         let expanded = Local::gensym();
@@ -881,8 +906,8 @@ impl Compile for SyntaxQuote {
         }
 
         let mut args = vec![
-            Value::from(RuntimeValue::from(self.template.clone())),
-            Value::from(RuntimeValue::from(ExpansionCombiner { uses })),
+            Value::Const(self.template.clone()),
+            ctxt.constant(|scope| RuntimeValue::new(scope, ExpansionCombiner { uses })),
         ];
 
         for expansion in expansions_seen.iter() {
@@ -962,10 +987,7 @@ fn compile_syntax_rules(
                     Cps::with_dest(
                         Inst::PrimOp(
                             PrimOp::Matches,
-                            vec![
-                                Value::from(RuntimeValue::from(rule.pattern.clone())),
-                                Value::from(arg),
-                            ],
+                            vec![Value::Const(rule.pattern.clone()), Value::from(arg)],
                             {
                                 let match_result = if rule.fender.is_some() {
                                     Local::gensym()
@@ -1006,7 +1028,9 @@ fn compile_syntax_rules(
                                             })),
                                             Box::new(Cps::new(Inst::App(
                                                 Value::from(k3),
-                                                vec![Value::from(RuntimeValue::from(false))],
+                                                vec![ctxt.constant(|_| {
+                                                    RuntimeValue::immediate_from(false)
+                                                })],
                                             ))),
                                         ))),
                                     )))
@@ -1027,7 +1051,7 @@ fn compile_syntax_rules(
 }
 
 impl Compile for Vector {
-    fn compile(&self, _ctxt: &Compiler, meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
+    fn compile(&self, ctxt: &Compiler, meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
         let k1 = Local::gensym();
         let k2 = Local::gensym();
 
@@ -1036,7 +1060,15 @@ impl Compile for Vector {
                 args: LambdaArgs::new(vec![k2], false, None),
                 body: Cps::new(Inst::App(
                     Value::from(k2),
-                    vec![Value::from(RuntimeValue::from(self.vals.clone()))],
+                    vec![ctxt.constant(|scope| {
+                        RuntimeValue::new(
+                            scope,
+                            self.vals
+                                .iter()
+                                .map(|val| val.read(scope))
+                                .collect::<Vec<_>>(),
+                        )
+                    })],
                 )),
                 val: k1,
                 span: None,
@@ -1046,7 +1078,7 @@ impl Compile for Vector {
     }
 }
 impl Compile for Vec<u8> {
-    fn compile(&self, _ctxt: &Compiler, meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
+    fn compile(&self, ctxt: &Compiler, meta_cont: &mut dyn FnMut(Value) -> Cps) -> Cps {
         let k1 = Local::gensym();
         let k2 = Local::gensym();
 
@@ -1055,7 +1087,7 @@ impl Compile for Vec<u8> {
                 args: LambdaArgs::new(vec![k2], false, None),
                 body: Cps::new(Inst::App(
                     Value::from(k2),
-                    vec![Value::from(RuntimeValue::from(self.clone()))],
+                    vec![ctxt.constant(|scope| RuntimeValue::new(scope, self.clone()))],
                 )),
                 val: k1,
                 span: None,

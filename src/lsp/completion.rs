@@ -6,6 +6,7 @@ use scheme_rs_macros::{maybe_async, maybe_await};
 
 use crate::{
     env::{Binding, Environment, GLOBAL_BINDING_TABLE, Var},
+    gc::{GcScope, Mutator},
     proc::Procedure,
     symbols::Symbol,
 };
@@ -17,6 +18,7 @@ use super::{
 
 #[maybe_async]
 pub(super) fn completions_for_document(
+    m: &mut Mutator,
     uri: &Uri,
     text: &str,
     position: Position,
@@ -24,10 +26,10 @@ pub(super) fn completions_for_document(
     // PERF: This reparses and rebuilds imports on every completion request.
     // Cache document analysis on open/change if completion starts feeling slow.
     let prefix = completion_prefix(text, position);
-    let mut items = if let Ok((form, env)) = parse_document(uri, text)
-        && maybe_await!(import_visible_libraries(&form, &env)).is_ok()
+    let mut items = if let Ok((form, env)) = parse_document(m, uri, text)
+        && maybe_await!(import_visible_libraries(m, &form, &env)).is_ok()
     {
-        maybe_await!(environment_completion_items(&env, &prefix))
+        maybe_await!(environment_completion_items(m, &env, &prefix))
     } else {
         Vec::new()
     };
@@ -38,7 +40,11 @@ pub(super) fn completions_for_document(
 }
 
 #[maybe_async]
-fn environment_completion_items(env: &Environment, prefix: &str) -> Vec<CompletionItem> {
+fn environment_completion_items(
+    m: &mut Mutator,
+    env: &Environment,
+    prefix: &str,
+) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     for (name, binding) in maybe_await!(imported_bindings(env)) {
         let label = name.to_string();
@@ -52,7 +58,7 @@ fn environment_completion_items(env: &Environment, prefix: &str) -> Vec<Completi
                 CompletionItemKind::KEYWORD,
                 "primitive syntax",
             ));
-        } else if maybe_await!(env.lookup_keyword(binding))
+        } else if maybe_await!(env.lookup_keyword(m, binding))
             .ok()
             .flatten()
             .is_some()
@@ -62,8 +68,8 @@ fn environment_completion_items(env: &Environment, prefix: &str) -> Vec<Completi
                 CompletionItemKind::KEYWORD,
                 "syntax keyword",
             ));
-        } else if let Some(var) = maybe_await!(env.lookup_var(binding)).ok().flatten() {
-            items.push(var_completion_item(label, var));
+        } else if let Some(var) = maybe_await!(env.lookup_var(m, binding)).ok().flatten() {
+            items.push(m.enter(|scope| var_completion_item(scope, label, var)));
         }
     }
     items
@@ -93,10 +99,10 @@ fn imported_bindings(env: &Environment) -> Vec<(Symbol, Binding)> {
         .collect()
 }
 
-fn var_completion_item(label: String, var: Var) -> CompletionItem {
+fn var_completion_item(scope: &GcScope<'_>, label: String, var: Var) -> CompletionItem {
     match var {
         Var::Global(global) => {
-            let value = global.read();
+            let value = global.read(scope);
             if let Some(procedure) = value.cast::<Procedure>() {
                 procedure_completion_item(label, &procedure)
             } else {

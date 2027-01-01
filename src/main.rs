@@ -9,7 +9,8 @@ use rustyline::{
 use scheme_rs::{
     env::TopLevelEnvironment,
     exceptions::Exception,
-    ports::{BufferMode, IntoPort, Port, Prompt, ReadFn, Transcoder},
+    gc::Mutator,
+    ports::{BufferMode, IntoPort, Port, Prompt, ReadFn, RootedPort, Transcoder},
     runtime::Runtime,
     syntax::{Span, Syntax},
 };
@@ -39,7 +40,9 @@ struct InputValidator;
 
 impl Validator for InputValidator {
     fn validate(&self, ctx: &mut ValidationContext<'_>) -> rustyline::Result<ValidationResult> {
-        let is_valid = Syntax::from_str(ctx.input(), None).is_ok();
+        // The read that waits for the input left its scope.
+        let is_valid =
+            Syntax::from_text(&mut Runtime::handle().mutator(), ctx.input(), None).is_ok();
         if is_valid {
             Ok(ValidationResult::Valid(None))
         } else {
@@ -68,12 +71,12 @@ pub struct TextStoringPrompt {
 impl IntoPort for TextStoringPrompt {
     fn read_fn() -> Option<ReadFn> {
         let prompt_read_fn = Prompt::<InputHelper, FileHistory>::read_fn().unwrap();
-        Some(Box::new(move |any, buff, start, count| {
+        Some(Box::new(move |any, buff| {
             let this = any.downcast_mut::<Self>().unwrap();
-            let written = (prompt_read_fn)(&mut this.prompt, buff, start, count)?;
+            let written = (prompt_read_fn)(&mut this.prompt, buff)?;
             this.text
                 .lock()
-                .push_str(str::from_utf8(&buff.as_slice()[start..(start + written)]).unwrap());
+                .push_str(str::from_utf8(&buff[..written]).unwrap());
             Ok(written)
         }))
     }
@@ -82,14 +85,14 @@ impl IntoPort for TextStoringPrompt {
 #[cfg(feature = "async")]
 impl IntoPort for TextStoringPrompt {
     fn read_fn() -> Option<ReadFn> {
-        Some(Box::new(move |any, buff, start, count| {
+        Some(Box::new(move |any, buff| {
             Box::pin(async move {
                 let prompt_read_fn = Prompt::read_fn().unwrap();
                 let this = any.downcast_mut::<Self>().unwrap();
-                let written = (prompt_read_fn)(&mut this.prompt, buff, start, count).await?;
+                let written = (prompt_read_fn)(&mut this.prompt, buff).await?;
                 this.text
                     .lock()
-                    .push_str(str::from_utf8(&buff.as_slice()[start..(start + written)]).unwrap());
+                    .push_str(str::from_utf8(&buff[..written]).unwrap());
                 Ok(written)
             })
         }))
@@ -121,10 +124,15 @@ fn entry(runtime: &Runtime) -> Result<(), Exception> {
         }
     }
 
+    maybe_await!(run(&mut runtime.mutator(), runtime, &args))
+}
+
+#[maybe_async]
+fn run(m: &mut Mutator, runtime: &Runtime, args: &Args) -> Result<(), Exception> {
     // Run any programs
     for file in &args.files {
         let path = Path::new(file);
-        maybe_await!(runtime.run_program(path))?;
+        maybe_await!(runtime.run_program(m, path))?;
     }
 
     if !args.files.is_empty() && !args.interactive {
@@ -133,8 +141,7 @@ fn entry(runtime: &Runtime) -> Result<(), Exception> {
 
     let repl = TopLevelEnvironment::new_repl();
 
-    maybe_await!(repl.import(repl.parse_import_set("(library (rnrs))").unwrap()))
-        .expect("Failed to import standard library");
+    maybe_await!(repl.import(m, "(library (rnrs))")).expect("Failed to import standard library");
 
     let config = Config::builder()
         .auto_add_history(true)
@@ -164,16 +171,20 @@ fn entry(runtime: &Runtime) -> Result<(), Exception> {
     };
 
     let mut span = Span::new("<prompt>");
-    let input_port = Port::new(
-        "<prompt>",
-        prompt,
-        BufferMode::Block,
-        Some(Transcoder::native()),
-    );
+    let input_port = m.enter(|scope| {
+        let port = Port::new(
+            scope,
+            "<prompt>",
+            prompt,
+            BufferMode::Block,
+            Some(Transcoder::native()),
+        );
+        RootedPort::new(scope, port)
+    });
 
     let mut n_results = 1;
     loop {
-        let sexpr = match maybe_await!(input_port.get_sexpr(span)) {
+        let sexpr = match maybe_await!(input_port.get_sexpr(m, span)) {
             Ok(Some((sexpr, new_span))) => {
                 span = new_span;
                 sexpr
@@ -186,7 +197,7 @@ fn entry(runtime: &Runtime) -> Result<(), Exception> {
             }
         };
 
-        match maybe_await!(repl.eval_sexpr(true, sexpr)) {
+        match maybe_await!(repl.eval_sexpr(m, true, sexpr)) {
             Ok(results) => {
                 for result in results.into_iter() {
                     println!("${n_results} = {result:?}");
@@ -194,13 +205,8 @@ fn entry(runtime: &Runtime) -> Result<(), Exception> {
                 }
             }
             Err(exception) => {
-                let mut source_cache = runtime.source_cache();
-                source_cache.store(
-                    span.file.clone(),
-                    text.lock().lines().map(|x| x.to_string()).collect(),
-                );
-                let mut out = String::new();
-                exception.pretty_print(&mut source_cache, &mut out).unwrap();
+                runtime.store_source(span.file.clone(), &text.lock());
+                let out = exception.to_string();
                 print!("{out}");
             }
         }
@@ -215,10 +221,7 @@ fn main() {
     let runtime = Runtime::handle();
 
     if let Err(exception) = maybe_await!(entry(&runtime)) {
-        let mut out = String::new();
-        exception
-            .pretty_print(&mut runtime.source_cache(), &mut out)
-            .unwrap();
+        let out = exception.to_string();
         print!("{out}");
         process::exit(1);
     };

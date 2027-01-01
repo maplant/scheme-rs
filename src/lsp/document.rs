@@ -5,18 +5,20 @@ use crate::{
     ast::{ImportSpec, Primitive},
     env::{Environment, TopLevelEnvironment},
     exceptions::Exception,
-    syntax::{Span, Syntax, parse::ParseSyntaxError},
+    gc::Mutator,
+    syntax::{RootedSyntax, Span, Syntax, parse::ParseSyntaxError},
 };
 
 pub(super) fn parse_document(
+    m: &mut Mutator,
     uri: &Uri,
     text: &str,
-) -> Result<(Syntax, Environment), ParseSyntaxError> {
+) -> Result<(RootedSyntax, Environment), ParseSyntaxError> {
     let file_name = document_file_name(uri);
-    let mut form = Syntax::from_str(text, Some(&file_name))?;
+    let mut form = Syntax::from_text(m, text, Some(&file_name))?;
     let program = TopLevelEnvironment::new_program(file_name.as_ref());
     let env = Environment::Top(program.clone());
-    form.add_scope(program.scope());
+    form.add_scope(m, program.scope());
     Ok((form, env))
 }
 
@@ -28,40 +30,61 @@ fn document_file_name(uri: &Uri) -> String {
 }
 
 #[maybe_async]
-pub(super) fn import_visible_libraries(form: &Syntax, env: &Environment) -> Result<(), Exception> {
-    if starts_with_import(form, env) {
-        maybe_await!(import_document_imports(form, env))?;
+pub(super) fn import_visible_libraries(
+    m: &mut Mutator,
+    form: &RootedSyntax,
+    env: &Environment,
+) -> Result<(), Exception> {
+    if starts_with_import(m, form, env) {
+        maybe_await!(import_document_imports(m, form, env))?;
     } else {
-        maybe_await!(env.import(env.parse_import_set("(library (rnrs))").unwrap()))?;
+        let rnrs = m.enter(|scope| env.parse_import_set(scope, "(library (rnrs))"))?;
+        maybe_await!(env.import_set(m, rnrs))?;
     }
 
     Ok(())
 }
 
-fn starts_with_import(form: &Syntax, env: &Environment) -> bool {
-    if let Some(first_form) = form.car()
-        && let Some(Syntax::Identifier { ident, .. }) = first_form.car()
-        && let Some(binding) = ident.resolve()
-    {
-        env.lookup_primitive(binding) == Some(Primitive::Import)
-    } else {
-        false
-    }
+fn starts_with_import(m: &mut Mutator, form: &RootedSyntax, env: &Environment) -> bool {
+    m.enter(|scope| {
+        let form = form.read(scope);
+        if let Some(first_form) = form.car()
+            && let Some(ident) = first_form.car().and_then(Syntax::as_ident)
+            && let Some(binding) = ident.resolve()
+        {
+            env.lookup_primitive(binding) == Some(Primitive::Import)
+        } else {
+            false
+        }
+    })
 }
 
 #[maybe_async]
-fn import_document_imports(form: &Syntax, env: &Environment) -> Result<(), Exception> {
-    let Some(forms) = form.as_list() else {
-        return Ok(());
-    };
+fn import_document_imports(
+    m: &mut Mutator,
+    form: &RootedSyntax,
+    env: &Environment,
+) -> Result<(), Exception> {
+    let import_sets = m.enter(|scope| {
+        let form = form.read(scope);
+        let Some(forms) = form.as_list() else {
+            return Ok::<_, Exception>(Vec::new());
+        };
+        let mut import_sets = Vec::new();
+        for form in forms {
+            if form.is_null() {
+                break;
+            }
+            if !form.has_car("import") {
+                continue;
+            }
+            import_sets.extend(ImportSpec::parse(scope, form)?.import_sets);
+        }
+        Ok(import_sets)
+    })?;
 
-    for form in forms.iter().take_while(|form| !form.is_null()) {
-        if !form.has_car("import") {
-            continue;
-        }
-        for import_set in ImportSpec::parse(form)?.import_sets {
-            maybe_await!(env.import(import_set))?;
-        }
+    for import_set in import_sets {
+        maybe_await!(env.import_set(m, import_set))?;
     }
 
     Ok(())

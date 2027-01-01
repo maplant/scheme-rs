@@ -1,6 +1,8 @@
 use scheme_rs::{
     env::TopLevelEnvironment,
-    proc::{ContBarrier, Procedure},
+    gc::Mutator,
+    proc::{Call, RootedProcedure},
+    runtime::Runtime,
     value::Expect1,
 };
 
@@ -8,33 +10,39 @@ use criterion::*;
 use scheme_rs_macros::{maybe_async, maybe_await};
 
 #[maybe_async]
-fn integrate_fn() -> Procedure {
+fn integrate_fn(m: &mut Mutator) -> RootedProcedure {
     let prog = TopLevelEnvironment::new_repl();
-    maybe_await!(prog.eval(true, "(import (benches integrate)) run"))
+    let run = maybe_await!(prog.eval(m, true, "(import (benches integrate)) run"))
         .unwrap()
         .expect1()
-        .unwrap()
+        .unwrap();
+    m.enter(|scope| RootedProcedure::new(scope, run.read(scope).try_into().unwrap()))
 }
 
 #[cfg(not(feature = "async"))]
 fn integrate_benchmark(c: &mut Criterion) {
-    let proc = integrate_fn();
+    let m = &mut Runtime::handle().mutator();
+    let proc = integrate_fn(m);
 
-    c.bench_function("integrate", |b| {
-        b.iter(|| proc.call(&[], &mut ContBarrier::new()));
-    });
+    c.bench_function("integrate", |b| b.iter(|| m.call(&proc, &[])));
 }
 
 #[cfg(feature = "async")]
 fn integrate_benchmark(c: &mut Criterion) {
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
     // Set up and compile the closure
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let proc = runtime.block_on(async move { integrate_fn().await });
+    let mut m = Runtime::handle().mutator();
+    let proc = runtime.block_on(integrate_fn(&mut m));
+    let m = Arc::new(Mutex::new(m));
 
     c.bench_function("integrate", |b| {
         b.to_async(&runtime).iter(|| {
             let val = proc.clone();
-            async move { val.call(&[], &mut ContBarrier::new()).await }
+            let m = m.clone();
+            async move { m.lock().await.call(&val, &[]).await }
         })
     });
 }

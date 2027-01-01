@@ -1,14 +1,11 @@
+use crate::gc::GcScope;
 use crate::{
-    keywords::Keyword,
-    num::Number,
-    ports::{PortData, PortInfo},
-    syntax::lex::ParseNumberError,
-    value::Value,
+    keywords::Keyword, num::Number, ports::Session, syntax::lex::ParseNumberError, value::Value,
 };
 
 pub use super::lex::LexerError;
 use super::{
-    Span, Syntax,
+    RootedSyntax, Span, Syntax,
     lex::{Character, Lexeme, Lexer, Token},
 };
 use scheme_rs_macros::{maybe_async, maybe_await};
@@ -40,10 +37,10 @@ macro_rules! token {
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn new(port_data: &'a mut PortData, port_info: &'a PortInfo, span: Span) -> Self {
+    pub(crate) fn new(session: Session<'a>, span: Span) -> Self {
         Parser {
             lookahead: Vec::new(),
-            lexer: Lexer::new(port_data, port_info, span),
+            lexer: Lexer::new(session, span),
         }
     }
 }
@@ -62,50 +59,80 @@ impl Parser<'_> {
         self.lexer.curr_span()
     }
 
+    fn wrapped(
+        &mut self,
+        span: Span,
+        value: impl for<'v> FnOnce(&GcScope<'v>) -> Value<'v>,
+    ) -> RootedSyntax {
+        self.lexer
+            .session
+            .enter(|scope| Syntax::new_wrapped(scope, value(scope), span).root(scope))
+    }
+
+    fn identifier(&mut self, name: &str, span: Span) -> RootedSyntax {
+        self.lexer
+            .session
+            .enter(|scope| Syntax::new_identifier(scope, name, span).root(scope))
+    }
+
+    fn new_list(&mut self, items: Vec<RootedSyntax>, span: Span) -> RootedSyntax {
+        self.lexer.session.enter(|scope| {
+            let items: Vec<_> = items.into_iter().map(|item| item.read(scope)).collect();
+            Syntax::new_list(scope, items, span).root(scope)
+        })
+    }
+
+    fn new_vector(&mut self, items: Vec<RootedSyntax>, span: Span) -> RootedSyntax {
+        self.lexer.session.enter(|scope| {
+            let items: Vec<_> = items.into_iter().map(|item| item.read(scope)).collect();
+            Syntax::new_vector(scope, items, span).root(scope)
+        })
+    }
+
     fn return_token(&mut self, token: Token) {
         self.lookahead.push(token)
     }
 
     #[cfg(feature = "async")]
-    pub fn expression(&mut self) -> BoxFuture<'_, Result<Option<Syntax>, ParseSyntaxError>> {
+    pub fn expression(&mut self) -> BoxFuture<'_, Result<Option<RootedSyntax>, ParseSyntaxError>> {
         Box::pin(self.expression_inner())
     }
 
     #[cfg(not(feature = "async"))]
-    pub fn expression(&mut self) -> Result<Option<Syntax>, ParseSyntaxError> {
+    pub fn expression(&mut self) -> Result<Option<RootedSyntax>, ParseSyntaxError> {
         self.expression_inner()
     }
 
     #[maybe_async]
-    fn expression_inner(&mut self) -> Result<Option<Syntax>, ParseSyntaxError> {
+    fn expression_inner(&mut self) -> Result<Option<RootedSyntax>, ParseSyntaxError> {
         match maybe_await!(self.next_token())?.ok_or(ParseSyntaxError::UnexpectedEof)? {
             // Literals:
-            token!(Lexeme::Boolean(b), span) => Ok(Some(Syntax::new_wrapped(Value::from(b), span))),
+            token!(Lexeme::Boolean(b), span) => {
+                Ok(Some(self.wrapped(span, |_| Value::immediate_from(b))))
+            }
             token!(Lexeme::Character(Character::Literal(c)), span) => {
-                Ok(Some(Syntax::new_wrapped(Value::from(c), span)))
+                Ok(Some(self.wrapped(span, |_| Value::immediate_from(c))))
             }
-            token!(Lexeme::Character(Character::Escaped(e)), span) => {
-                Ok(Some(Syntax::new_wrapped(Value::from(char::from(e)), span)))
-            }
+            token!(Lexeme::Character(Character::Escaped(e)), span) => Ok(Some(
+                self.wrapped(span, |_| Value::immediate_from(char::from(e))),
+            )),
             token!(Lexeme::Character(Character::Unicode(u)), span) => {
-                Ok(Some(Syntax::new_wrapped(
-                    Value::from(char::try_from(u32::from_str_radix(&u, 16).unwrap())?),
-                    span,
-                )))
+                let chr = char::try_from(u32::from_str_radix(&u, 16).unwrap())?;
+                Ok(Some(self.wrapped(span, |_| Value::immediate_from(chr))))
             }
-            token!(Lexeme::String(s), span) => Ok(Some(Syntax::new_wrapped(Value::from(s), span))),
-            token!(Lexeme::Keyword(name), span) => {
-                Ok(Some(Syntax::new_wrapped(Keyword::intern(&name), span)))
+            token!(Lexeme::String(s), span) => {
+                Ok(Some(self.wrapped(span, |scope| Value::new(scope, s))))
             }
-            token!(Lexeme::Number(n), span) => Ok(Some(Syntax::new_wrapped(
-                Value::from(Number::try_from(n)?),
-                span,
-            ))),
+            token!(Lexeme::Keyword(name), span) => Ok(Some(
+                self.wrapped(span, |scope| Keyword::intern(scope, &name)),
+            )),
+            token!(Lexeme::Number(n), span) => {
+                let number = Number::try_from(n)?;
+                Ok(Some(self.wrapped(span, |scope| Value::new(scope, number))))
+            }
 
             // Identifiers:
-            token!(Lexeme::Identifier(ident), span) => {
-                Ok(Some(Syntax::new_identifier(&ident, span)))
-            }
+            token!(Lexeme::Identifier(ident), span) => Ok(Some(self.identifier(&ident, span))),
 
             // Lists:
             token!(Lexeme::LParen, span) => {
@@ -156,7 +183,7 @@ impl Parser<'_> {
     }
 
     #[maybe_async]
-    pub fn get_sexpr(&mut self) -> Result<Syntax, ParseSyntaxError> {
+    pub fn get_sexpr(&mut self) -> Result<RootedSyntax, ParseSyntaxError> {
         loop {
             if let Some(expr) = maybe_await!(self.expression())? {
                 return Ok(expr);
@@ -165,7 +192,7 @@ impl Parser<'_> {
     }
 
     #[maybe_async]
-    pub fn get_sexpr_or_eof(&mut self) -> Result<Option<Syntax>, ParseSyntaxError> {
+    pub fn get_sexpr_or_eof(&mut self) -> Result<Option<RootedSyntax>, ParseSyntaxError> {
         loop {
             // Check for EOF
             match maybe_await!(self.next_token()) {
@@ -181,7 +208,7 @@ impl Parser<'_> {
     }
 
     #[maybe_async]
-    pub fn all_sexprs(&mut self) -> Result<Syntax, ParseSyntaxError> {
+    pub fn all_sexprs(&mut self) -> Result<RootedSyntax, ParseSyntaxError> {
         let start_span = self.lexer.curr_span();
         let mut sexprs = Vec::new();
         loop {
@@ -189,11 +216,8 @@ impl Parser<'_> {
             match maybe_await!(self.next_token()) {
                 Ok(None) => {
                     let end_span = self.lexer.curr_span();
-                    sexprs.push(Syntax::new_wrapped(Value::null(), end_span));
-                    return Ok(Syntax::List {
-                        list: sexprs,
-                        span: start_span,
-                    });
+                    sexprs.push(self.wrapped(end_span, |_| Value::null()));
+                    return Ok(self.new_list(sexprs, start_span));
                 }
                 Err(err) => return Err(ParseSyntaxError::Lex(err)),
                 Ok(Some(token)) => self.return_token(token),
@@ -204,7 +228,7 @@ impl Parser<'_> {
     }
 
     #[maybe_async]
-    fn list(&mut self, span: Span, closing: Lexeme) -> Result<Syntax, ParseSyntaxError> {
+    fn list(&mut self, span: Span, closing: Lexeme) -> Result<RootedSyntax, ParseSyntaxError> {
         match maybe_await!(self.next_token())?.ok_or(ParseSyntaxError::UnexpectedEof)? {
             // We allow for (. expr) to resolve to expr, just because it's
             // easier. Maybe we'll disallow this eventualy
@@ -212,7 +236,7 @@ impl Parser<'_> {
             // If the first token is a closing paren, then this is an empty
             // list
             token if token.lexeme == closing => {
-                return Ok(Syntax::new_wrapped(Value::null(), token.span));
+                return Ok(self.wrapped(token.span, |_| Value::null()));
             }
             // Otherwise, push the token back and continue
             token => {
@@ -227,8 +251,8 @@ impl Parser<'_> {
             }
             match maybe_await!(self.next_token())?.ok_or(ParseSyntaxError::UnexpectedEof)? {
                 token if token.lexeme == closing => {
-                    output.push(Syntax::new_wrapped(Value::null(), token.span));
-                    return Ok(Syntax::new_list(output, span));
+                    output.push(self.wrapped(token.span, |_| Value::null()));
+                    return Ok(self.new_list(output, span));
                 }
                 token!(Lexeme::Period) => {
                     let peek1 =
@@ -239,8 +263,8 @@ impl Parser<'_> {
                         // Proper list with period:
                         (token!(Lexeme::LParen, end_span), token!(Lexeme::RParen))
                         | (token!(Lexeme::LBracket, end_span), token!(Lexeme::RBracket)) => {
-                            output.push(Syntax::new_wrapped(Value::null(), end_span));
-                            return Ok(Syntax::new_list(output, span));
+                            output.push(self.wrapped(end_span, |_| Value::null()));
+                            return Ok(self.new_list(output, span));
                         }
                         // Improper list:
                         (peek1, peek2) => {
@@ -252,7 +276,7 @@ impl Parser<'_> {
                     let last =
                         maybe_await!(self.next_token())?.ok_or(ParseSyntaxError::UnexpectedEof)?;
                     if last.lexeme == closing {
-                        return Ok(Syntax::new_list(output, span));
+                        return Ok(self.new_list(output, span));
                     } else {
                         return Err(ParseSyntaxError::ExpectedClosingParen { span: last.span });
                     }
@@ -263,11 +287,11 @@ impl Parser<'_> {
     }
 
     #[maybe_async]
-    fn vector(&mut self, span: Span) -> Result<Syntax, ParseSyntaxError> {
+    fn vector(&mut self, span: Span) -> Result<RootedSyntax, ParseSyntaxError> {
         let mut output = Vec::new();
         loop {
             match maybe_await!(self.next_token())?.ok_or(ParseSyntaxError::UnexpectedEof)? {
-                token!(Lexeme::RParen) => return Ok(Syntax::new_vector(output, span)),
+                token!(Lexeme::RParen) => return Ok(self.new_vector(output, span)),
                 token => {
                     self.return_token(token);
                     if let Some(expr) = maybe_await!(self.expression())? {
@@ -279,7 +303,7 @@ impl Parser<'_> {
     }
 
     #[maybe_async]
-    fn byte_vector(&mut self, span: Span) -> Result<Syntax, ParseSyntaxError> {
+    fn byte_vector(&mut self, span: Span) -> Result<RootedSyntax, ParseSyntaxError> {
         let mut output = Vec::new();
         loop {
             match maybe_await!(self.next_token())?.ok_or(ParseSyntaxError::UnexpectedEof)? {
@@ -294,7 +318,7 @@ impl Parser<'_> {
                     return Err(ParseSyntaxError::NonByte { span });
                 }
                 token!(Lexeme::RParen) => {
-                    return Ok(Syntax::new_wrapped(Value::from(output), span));
+                    return Ok(self.wrapped(span, |scope| Value::new(scope, output)));
                 }
                 token => {
                     return Err(ParseSyntaxError::NonByte { span: token.span });
@@ -304,17 +328,22 @@ impl Parser<'_> {
     }
 
     #[maybe_async]
-    fn alias(&mut self, alias: &str, span: Span) -> Result<Syntax, ParseSyntaxError> {
+    fn alias(&mut self, alias: &str, span: Span) -> Result<RootedSyntax, ParseSyntaxError> {
         let expr = maybe_await!(self.get_sexpr())?;
-        let expr_span = expr.span().clone();
-        Ok(Syntax::new_list(
-            vec![
-                Syntax::new_identifier(alias, span.clone()),
-                expr,
-                Syntax::new_wrapped(Value::null(), expr_span),
-            ],
-            span,
-        ))
+        Ok(self.lexer.session.enter(|scope| {
+            let expr = expr.read(scope);
+            let expr_span = expr.span().clone();
+            Syntax::new_list(
+                scope,
+                [
+                    Syntax::new_identifier(scope, alias, span.clone()),
+                    expr,
+                    Syntax::new_wrapped(scope, Value::null(), expr_span),
+                ],
+                span,
+            )
+            .root(scope)
+        }))
     }
 }
 

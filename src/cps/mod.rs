@@ -15,7 +15,7 @@
 use crate::{
     cps::analysis::Uses,
     env::{Global, Local, Var},
-    gc::Trace,
+    gc::{GcScope, RootedValue, Trace},
     symbols::Symbol,
     syntax::Span,
     value::Value as RuntimeValue,
@@ -33,7 +33,7 @@ mod reduce;
 #[derive(Clone, PartialEq)]
 pub enum Value {
     Var(Var),
-    Const(RuntimeValue),
+    Const(RootedValue),
 }
 
 impl Value {
@@ -53,18 +53,16 @@ impl Value {
         }
     }
 
-    fn to_const(&self) -> Option<RuntimeValue> {
+    pub(crate) fn constant<'gc>(scope: &GcScope<'gc>, value: RuntimeValue<'gc>) -> Self {
+        Self::Const(value.root(scope))
+    }
+
+    fn to_const<'gc>(&self, scope: &GcScope<'gc>) -> Option<RuntimeValue<'gc>> {
         if let Self::Const(value) = self {
-            Some(value.clone())
+            Some(value.read(scope))
         } else {
             None
         }
-    }
-}
-
-impl From<RuntimeValue> for Value {
-    fn from(v: RuntimeValue) -> Self {
-        Self::Const(v)
     }
 }
 
@@ -313,10 +311,7 @@ impl LambdaArgs {
 impl Cps {
     /// Take ownership of and modify the term, replacing it
     fn update_term(&mut self, updater: impl FnOnce(Cps) -> Cps) {
-        let old_term = std::mem::replace(
-            self,
-            Cps::new(Inst::Halt(Value::from(RuntimeValue::undefined()))),
-        );
+        let old_term = std::mem::replace(self, Cps::new(Inst::Halt(Value::from(Local::gensym()))));
         *self = (updater)(old_term);
     }
 

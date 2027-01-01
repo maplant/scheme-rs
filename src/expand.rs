@@ -3,12 +3,13 @@ use crate::{
     ast::{Expression, ParseContext},
     env::{Binding, Environment, Local, Scope, add_binding},
     exceptions::Exception,
-    gc::Trace,
-    proc::Procedure,
+    gc::{GcScope, Mutator, RootedValue, Trace},
+    proc::{Execution, Procedure},
     records::{Embeddable, Embedded},
     registry::define,
+    runtime::scope_of,
     symbols::Symbol,
-    syntax::{Identifier, Span, Syntax},
+    syntax::{Identifier, RootedSyntax, Span, Syntax, SyntaxKind},
     value::Value,
 };
 use scheme_rs_macros::{maybe_async, maybe_await, runtime_fn};
@@ -18,23 +19,34 @@ mod error {
 
     use super::*;
 
-    pub(super) fn no_pattern_variables_in_template(form: &Syntax) -> Exception {
+    pub(super) fn no_pattern_variables_in_template<'gc>(
+        scope: &GcScope<'gc>,
+        form: &Syntax<'gc>,
+    ) -> Exception {
         Exception::from((
             Message::new("no pattern variables in template"),
-            SyntaxViolation::new(form.clone(), None),
+            SyntaxViolation::new(form.root(scope), None),
         ))
     }
-    pub(super) fn too_few_ellipsis(sym: Symbol, form: &Syntax) -> Exception {
+    pub(super) fn too_few_ellipsis<'gc>(
+        scope: &GcScope<'gc>,
+        sym: Symbol,
+        form: &Syntax<'gc>,
+    ) -> Exception {
         Exception::from((
-            Message::new(format!("too few ellipsis for pattern variable {sym}",)),
-            SyntaxViolation::new(form.clone(), None),
+            Message::new(format!("too few ellipsis for pattern variable {sym}")),
+            SyntaxViolation::new(form.root(scope), None),
         ))
     }
 
-    pub(super) fn too_many_ellipsis(sym: Symbol, form: &Syntax) -> Exception {
+    pub(super) fn too_many_ellipsis<'gc>(
+        scope: &GcScope<'gc>,
+        sym: Symbol,
+        form: &Syntax<'gc>,
+    ) -> Exception {
         Exception::from((
             Message::new(format!("too many ellipsis for pattern variable {sym}")),
-            SyntaxViolation::new(form.clone(), None),
+            SyntaxViolation::new(form.root(scope), None),
         ))
     }
 
@@ -42,17 +54,21 @@ mod error {
         Exception::error("pattern variables in an ellipsis differ in length")
     }
 
-    pub(super) fn multiple_ellipsis_at_same_level(form: &Syntax) -> Exception {
+    pub(super) fn multiple_ellipsis_at_same_level<'gc>(
+        scope: &GcScope<'gc>,
+        form: &Syntax<'gc>,
+    ) -> Exception {
         Exception::from((
             Message::new("misplaced ellipsis in pattern"),
-            SyntaxViolation::new(form.clone(), None),
+            SyntaxViolation::new(form.root(scope), None),
         ))
     }
 }
 
 #[derive(Clone, Trace, Debug)]
 pub struct SyntaxRule {
-    pub pattern: Pattern,
+    /// A [`Pattern`].
+    pub pattern: RootedValue,
     pub binds: Local,
     pub fender: Option<Expression>,
     pub output_expression: Expression,
@@ -61,33 +77,40 @@ pub struct SyntaxRule {
 impl SyntaxRule {
     #[maybe_async]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn compile<'a>(
+    pub(crate) fn compile(
+        m: &mut Mutator,
         ctxt: &ParseContext,
-        keywords: &HashSet<&'a Identifier>,
-        pattern: &'a Syntax,
-        fender: Option<&'a Syntax>,
-        output_expression: &'a Syntax,
+        keywords: &HashSet<&Identifier>,
+        pattern: &RootedSyntax,
+        fender: Option<&RootedSyntax>,
+        output_expression: &RootedSyntax,
         env: &Environment,
         mutable_vars: &mut HashSet<Local>,
         ellipsis: Symbol,
     ) -> Result<Self, Exception> {
         let mut variables = HashMap::default();
         let pattern_scope = Scope::new();
-        let pattern = Pattern::compile(
-            pattern,
-            keywords,
-            0,
-            pattern_scope,
-            &mut variables,
-            ellipsis,
-        )?;
+        let pattern = m.enter(|scope| {
+            let pattern = pattern.read(scope);
+            let pattern = Pattern::compile(
+                scope,
+                &pattern,
+                keywords,
+                0,
+                pattern_scope,
+                &mut variables,
+                ellipsis,
+            )?;
+            Ok::<_, Exception>(Value::new(scope, pattern).root(scope))
+        })?;
         let binds = Local::gensym();
         let env = env.new_syntax_case_contour(pattern_scope, binds, variables);
         let ctxt = ctxt.with_ellipsis(ellipsis);
         let fender = if let Some(fender) = fender {
             let mut fender = fender.clone();
-            fender.add_scope(pattern_scope);
+            fender.add_scope(m, pattern_scope);
             Some(maybe_await!(Expression::parse(
+                m,
                 &ctxt,
                 fender,
                 &env,
@@ -97,8 +120,9 @@ impl SyntaxRule {
             None
         };
         let mut output_expression = output_expression.clone();
-        output_expression.add_scope(pattern_scope);
+        output_expression.add_scope(m, pattern_scope);
         let output_expression = maybe_await!(Expression::parse(
+            m,
             &ctxt,
             output_expression,
             &env,
@@ -115,64 +139,68 @@ impl SyntaxRule {
 
 #[derive(Clone, Debug, Trace, Embeddable)]
 #[scheme(name = "%pattern", sealed = true, opaque = true)]
-pub enum Pattern {
+pub enum Pattern<'gc> {
     Underscore,
-    Ellipsis(Box<Pattern>),
-    List(Vec<Pattern>),
-    Vector(Vec<Pattern>),
+    Ellipsis(Box<Pattern<'gc>>),
+    List(Vec<Pattern<'gc>>),
+    Vector(Vec<Pattern<'gc>>),
     Variable(Binding),
     Keyword(Identifier),
-    Literal(Value),
+    Literal(Value<'gc>),
 }
 
-impl Pattern {
+impl<'gc> Pattern<'gc> {
     pub fn compile<'a>(
-        expr: &'a Syntax,
+        scope: &GcScope<'gc>,
+        expr: &Syntax<'gc>,
         keywords: &HashSet<&'a Identifier>,
         curr_nesting_level: usize,
-        scope: Scope,
+        pattern_scope: Scope,
         variables: &mut HashMap<Binding, usize>,
         ellipsis: Symbol,
     ) -> Result<Self, Exception> {
-        Ok(match expr {
+        Ok(match expr.kind() {
             // Allow for underscores as keywords
-            Syntax::Identifier { ident, .. } if keywords.contains(&ident) => {
+            SyntaxKind::Identifier { ident, .. } if keywords.contains(&ident) => {
                 Self::Keyword(ident.clone())
             }
-            Syntax::Identifier { ident, .. } if ident.sym == "_" => Self::Underscore,
-            Syntax::Identifier { ident, .. } => {
+            SyntaxKind::Identifier { ident, .. } if ident.sym == "_" => Self::Underscore,
+            SyntaxKind::Identifier { ident, .. } => {
                 let mut ident = ident.clone();
-                ident.add_scope(scope);
+                ident.add_scope(pattern_scope);
                 let binding = Binding::new();
                 add_binding(ident, binding);
                 variables.insert(binding, curr_nesting_level);
                 Self::Variable(binding)
             }
-            Syntax::List { list, .. } => Self::List(Self::compile_slice(
+            SyntaxKind::List { list, .. } => Self::List(Self::compile_slice(
+                scope,
                 list,
                 keywords,
                 curr_nesting_level,
-                scope,
+                pattern_scope,
                 variables,
                 ellipsis,
             )?),
-            Syntax::Vector { vector, .. } => Self::Vector(Self::compile_slice(
+            SyntaxKind::Vector { vector, .. } => Self::Vector(Self::compile_slice(
+                scope,
                 vector,
                 keywords,
                 curr_nesting_level,
-                scope,
+                pattern_scope,
                 variables,
                 ellipsis,
             )?),
-            Syntax::Wrapped { value, .. } => Self::Literal(value.clone()),
+            SyntaxKind::Wrapped { value, .. } => Self::Literal(*value),
         })
     }
 
     fn compile_slice<'a>(
-        mut expr: &'a [Syntax],
+        scope: &GcScope<'gc>,
+        mut expr: &[Syntax<'gc>],
         keywords: &HashSet<&'a Identifier>,
         curr_nesting_level: usize,
-        scope: Scope,
+        pattern_scope: Scope,
         variables: &mut HashMap<Binding, usize>,
         ellipsis: Symbol,
     ) -> Result<Vec<Self>, Exception> {
@@ -181,23 +209,21 @@ impl Pattern {
         loop {
             match expr {
                 [] => break,
-                [
-                    pattern,
-                    Syntax::Identifier {
-                        ident: ellipsis_ident,
-                        ..
-                    },
-                    tail @ ..,
-                ] if ellipsis_ident.sym == ellipsis => {
+                [pattern, maybe_ellipsis, tail @ ..]
+                    if maybe_ellipsis
+                        .as_ident()
+                        .is_some_and(|ident| ident.sym == ellipsis) =>
+                {
                     if seen_ellipsis {
-                        return Err(error::multiple_ellipsis_at_same_level(pattern));
+                        return Err(error::multiple_ellipsis_at_same_level(scope, pattern));
                     }
                     seen_ellipsis = true;
                     output.push(Self::Ellipsis(Box::new(Pattern::compile(
+                        scope,
                         pattern,
                         keywords,
                         curr_nesting_level + 1,
-                        scope,
+                        pattern_scope,
                         variables,
                         ellipsis,
                     )?)));
@@ -205,10 +231,11 @@ impl Pattern {
                 }
                 [head, tail @ ..] => {
                     output.push(Self::compile(
+                        scope,
                         head,
                         keywords,
                         curr_nesting_level,
-                        scope,
+                        pattern_scope,
                         variables,
                         ellipsis,
                     )?);
@@ -233,7 +260,7 @@ impl Pattern {
         }
     }
 
-    fn matches(&self, expr: &Syntax, env: &mut MatchEnv) -> bool {
+    fn matches(&self, scope: &GcScope<'gc>, expr: &Syntax<'gc>, env: &mut MatchEnv<'gc>) -> bool {
         match self {
             Self::Underscore => !expr.is_null(),
             Self::Variable(binding) => {
@@ -245,28 +272,33 @@ impl Pattern {
                 true
             }
             Self::Literal(lhs) => {
-                if let Syntax::Wrapped { value: rhs, .. } = expr {
+                if let SyntaxKind::Wrapped { value: rhs, .. } = expr.kind() {
                     lhs.equal(rhs)
                 } else {
                     false
                 }
             }
             Self::Keyword(lhs) => {
-                if let Syntax::Identifier { ident: rhs, .. } = expr {
+                if let SyntaxKind::Identifier { ident: rhs, .. } = expr.kind() {
                     lhs.free_identifier_equal(rhs)
                 } else {
                     false
                 }
             }
-            Self::List(list) => match_list(list, expr, env),
-            Self::Vector(vec) => match_vec(vec, expr, env),
+            Self::List(list) => match_list(scope, list, expr, env),
+            Self::Vector(vec) => match_vec(scope, vec, expr, env),
             // We shouldn't ever see this outside of lists
             Self::Ellipsis(_) => unreachable!(),
         }
     }
 }
 
-fn match_ellipsis(patterns: &[Pattern], exprs: &[Syntax], env: &mut MatchEnv) -> bool {
+fn match_ellipsis<'gc>(
+    scope: &GcScope<'gc>,
+    patterns: &[Pattern<'gc>],
+    exprs: &[Syntax<'gc>],
+    env: &mut MatchEnv<'gc>,
+) -> bool {
     // The ellipsis gets to consume any extra items, thus the difference:
     let Some(extra_items) = (exprs.len() + 1).checked_sub(patterns.len()) else {
         return false;
@@ -283,7 +315,7 @@ fn match_ellipsis(patterns: &[Pattern], exprs: &[Syntax], env: &mut MatchEnv) ->
             for _ in 0..extra_items {
                 let expr = expr_iter.next().unwrap();
                 let mut sub = MatchEnv::default();
-                if !muncher.matches(expr, &mut sub) {
+                if !muncher.matches(scope, expr, &mut sub) {
                     return false;
                 }
                 for (binding, m) in sub.binds.into_iter() {
@@ -297,7 +329,7 @@ fn match_ellipsis(patterns: &[Pattern], exprs: &[Syntax], env: &mut MatchEnv) ->
         } else {
             // Otherwise, match the pattern normally
             let expr = expr_iter.next().unwrap();
-            if !pattern.matches(expr, env) {
+            if !pattern.matches(scope, expr, env) {
                 return false;
             }
         }
@@ -308,19 +340,24 @@ fn match_ellipsis(patterns: &[Pattern], exprs: &[Syntax], env: &mut MatchEnv) ->
     true
 }
 
-fn match_list(patterns: &[Pattern], expr: &Syntax, env: &mut MatchEnv) -> bool {
+fn match_list<'gc>(
+    scope: &GcScope<'gc>,
+    patterns: &[Pattern<'gc>],
+    expr: &Syntax<'gc>,
+    env: &mut MatchEnv<'gc>,
+) -> bool {
     assert!(!patterns.is_empty());
 
-    let exprs = match expr {
-        Syntax::List { list, .. } => list,
-        Syntax::Wrapped { value, .. } if value.is_null() => std::slice::from_ref(expr),
+    let exprs = match expr.kind() {
+        SyntaxKind::List { list, .. } => list.as_ref(),
+        SyntaxKind::Wrapped { value, .. } if value.is_null() => std::slice::from_ref(expr),
         _ => return false,
     };
 
     if patterns.iter().any(|p| matches!(p, Pattern::Ellipsis(_))) {
-        match_ellipsis(patterns, exprs, env)
+        match_ellipsis(scope, patterns, exprs, env)
     } else if let Some((cdr, head)) = patterns.split_last() {
-        // The pattern is an list that contains no ellipsis.
+        // The pattern is a list that contains no ellipsis.
         // Match in order until the last pattern, then match that to the nth
         // cdr.
         let mut exprs = exprs.iter();
@@ -328,7 +365,7 @@ fn match_list(patterns: &[Pattern], expr: &Syntax, env: &mut MatchEnv) -> bool {
             let Some(expr) = exprs.next() else {
                 continue;
             };
-            if !pattern.matches(expr, env) {
+            if !pattern.matches(scope, expr, env) {
                 return false;
             }
         }
@@ -336,28 +373,37 @@ fn match_list(patterns: &[Pattern], expr: &Syntax, env: &mut MatchEnv) -> bool {
         let exprs: Vec<_> = exprs.cloned().collect();
         match exprs.as_slice() {
             [] => false,
-            [x] => cdr.matches(x, env),
-            _ => cdr.matches(&Syntax::new_list(exprs, expr.span().clone()), env),
+            [x] => cdr.matches(scope, x, env),
+            _ => cdr.matches(
+                scope,
+                &Syntax::new_list(scope, exprs, expr.span().clone()),
+                env,
+            ),
         }
     } else {
         false
     }
 }
 
-fn match_vec(patterns: &[Pattern], expr: &Syntax, env: &mut MatchEnv) -> bool {
-    let Syntax::Vector { vector: exprs, .. } = expr else {
+fn match_vec<'gc>(
+    scope: &GcScope<'gc>,
+    patterns: &[Pattern<'gc>],
+    expr: &Syntax<'gc>,
+    env: &mut MatchEnv<'gc>,
+) -> bool {
+    let SyntaxKind::Vector { vector: exprs, .. } = expr.kind() else {
         return false;
     };
 
     let contains_ellipsis = patterns.iter().any(|p| matches!(p, Pattern::Ellipsis(_)));
 
     if contains_ellipsis {
-        match_ellipsis(patterns, exprs, env)
+        match_ellipsis(scope, patterns, exprs, env)
     } else if patterns.len() != exprs.len() {
         false
     } else {
         for (pattern, expr) in patterns.iter().zip(exprs.iter()) {
-            if !pattern.matches(expr, env) {
+            if !pattern.matches(scope, expr, env) {
                 return false;
             }
         }
@@ -366,15 +412,15 @@ fn match_vec(patterns: &[Pattern], expr: &Syntax, env: &mut MatchEnv) -> bool {
 }
 
 #[derive(Clone, Debug, Trace)]
-enum Match {
-    Leaf(Syntax),
-    Seq(Vec<Match>),
+enum Match<'gc> {
+    Leaf(Syntax<'gc>),
+    Seq(Vec<Match<'gc>>),
 }
 
 #[derive(Clone, Debug, Default, Trace, Embeddable)]
 #[scheme(name = "%match-env", sealed = true, opaque = true)]
-pub struct MatchEnv {
-    binds: HashMap<Binding, Match>,
+pub struct MatchEnv<'gc> {
+    binds: HashMap<Binding, Match<'gc>>,
 }
 
 #[derive(Debug, Trace, Embeddable)]
@@ -384,23 +430,28 @@ pub struct ExpansionCombiner {
 }
 
 #[runtime_fn]
-unsafe extern "C" fn matches(pattern: *const (), value: *const ()) -> *const () {
-    let pattern = unsafe { Value::from_raw_inc_rc(pattern) };
+unsafe extern "C" fn matches<'gc>(
+    pattern: *const (),
+    value: *const (),
+    exec: *mut Execution<'gc>,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
+    let pattern = unsafe { Value::from_raw(pattern) };
     let pattern = pattern.try_to::<Embedded<Pattern>>().unwrap();
 
-    let value = unsafe { Value::from_raw_inc_rc(value) };
-    let syntax = Syntax::wrap(value, &Span::default());
+    let value = unsafe { Value::from_raw(value) };
+    let syntax = Syntax::wrap(scope, value, &Span::default());
 
     let mut env = MatchEnv::default();
-    if pattern.matches(&syntax, &mut env) {
-        Value::into_raw(Value::from(env))
+    if pattern.matches(scope, &syntax, &mut env) {
+        Value::into_raw(Value::new(scope, env))
     } else {
-        Value::into_raw(Value::from(false))
+        Value::into_raw(Value::immediate_from(false))
     }
 }
 
 impl ExpansionCombiner {
-    fn combine_envs(&self, envs: &[MatchEnv]) -> MatchEnv {
+    fn combine_envs<'gc>(&self, envs: &[MatchEnv<'gc>]) -> MatchEnv<'gc> {
         let binds = self
             .uses
             .iter()
@@ -417,144 +468,139 @@ impl ExpansionCombiner {
 
 #[derive(Clone, Debug, Trace, Embeddable)]
 #[scheme(name = "%template", sealed = true, opaque = true)]
-pub enum Template {
-    Ellipsis(Box<Template>),
-    List(Vec<Template>),
-    Vector(Vec<Template>),
+pub enum Template<'gc> {
+    Ellipsis(Box<Template<'gc>>),
+    List(Vec<Template<'gc>>),
+    Vector(Vec<Template<'gc>>),
     Variable(Binding),
-    Wrapped(Syntax),
+    Wrapped(Syntax<'gc>),
 }
 
-impl Template {
+impl<'gc> Template<'gc> {
     pub(crate) fn compile(
-        expr: &Syntax,
+        scope: &GcScope<'gc>,
+        expr: &Syntax<'gc>,
         env: &Environment,
         expansions: &mut HashMap<Binding, Local>,
         ellipsis: Symbol,
     ) -> Result<Self, Exception> {
-        check_ellipsis(expr, env, ellipsis)?;
-        Self::compile_inner(expr, env, expansions, ellipsis)
+        check_ellipsis(scope, expr, env, ellipsis)?;
+        Self::compile_inner(scope, expr, env, expansions, ellipsis)
     }
 
     fn is_wrapped(&self) -> bool {
         matches!(self, Self::Wrapped(_))
     }
 
-    fn new_list(list: Vec<Template>, span: Span) -> Self {
+    fn new_list(scope: &GcScope<'gc>, list: Vec<Self>, span: Span) -> Self {
         if list.iter().all(Template::is_wrapped) {
-            Self::Wrapped(Syntax::new_list(
-                list.into_iter()
-                    .map(|wrapped| match wrapped {
-                        Template::Wrapped(wrapped) => wrapped,
-                        _ => unreachable!(),
-                    })
-                    .collect(),
-                span,
-            ))
+            let items: Vec<_> = list
+                .into_iter()
+                .map(|wrapped| match wrapped {
+                    Template::Wrapped(wrapped) => wrapped,
+                    _ => unreachable!(),
+                })
+                .collect();
+            Self::Wrapped(Syntax::new_list(scope, items, span))
         } else {
             Self::List(list)
         }
     }
 
-    fn new_vector(vec: Vec<Template>, span: Span) -> Self {
+    fn new_vector(scope: &GcScope<'gc>, vec: Vec<Self>, span: Span) -> Self {
         if vec.iter().all(Template::is_wrapped) {
-            Self::Wrapped(Syntax::new_vector(
-                vec.into_iter()
-                    .map(|wrapped| match wrapped {
-                        Template::Wrapped(wrapped) => wrapped,
-                        _ => unreachable!(),
-                    })
-                    .collect(),
-                span,
-            ))
+            let items: Vec<_> = vec
+                .into_iter()
+                .map(|wrapped| match wrapped {
+                    Template::Wrapped(wrapped) => wrapped,
+                    _ => unreachable!(),
+                })
+                .collect();
+            Self::Wrapped(Syntax::new_vector(scope, items, span))
         } else {
             Self::Vector(vec)
         }
     }
 
     fn compile_inner(
-        expr: &Syntax,
+        scope: &GcScope<'gc>,
+        expr: &Syntax<'gc>,
         env: &Environment,
         expansions: &mut HashMap<Binding, Local>,
         ellipsis: Symbol,
     ) -> Result<Self, Exception> {
-        match expr {
-            Syntax::List { list, span, .. } => {
-                if let [
-                    Syntax::Identifier {
-                        ident: ellipsis_ident,
-                        ..
-                    },
-                    template,
-                    _,
-                ] = list.as_slice()
-                    && ellipsis_ident.sym == ellipsis
+        match expr.kind() {
+            SyntaxKind::List { list, span } => {
+                if let [ellipsis_syn, template, _] = list.as_ref()
+                    && ellipsis_syn
+                        .as_ident()
+                        .is_some_and(|ident| ident.sym == ellipsis)
                 {
-                    Self::compile_escaped(template, env, expansions)
+                    Self::compile_escaped(scope, template, env, expansions)
                 } else {
                     Ok(Self::new_list(
-                        Self::compile_slice(list, env, expansions, ellipsis)?,
+                        scope,
+                        Self::compile_slice(scope, list, env, expansions, ellipsis)?,
                         span.clone(),
                     ))
                 }
             }
-            Syntax::Vector { vector, span, .. } => Ok(Self::new_vector(
-                Self::compile_slice(vector, env, expansions, ellipsis)?,
+            SyntaxKind::Vector { vector, span } => Ok(Self::new_vector(
+                scope,
+                Self::compile_slice(scope, vector, env, expansions, ellipsis)?,
                 span.clone(),
             )),
-            Syntax::Identifier { ident, .. } if ident.sym == ellipsis => {
-                Err(Exception::syntax(expr.clone(), None))
+            SyntaxKind::Identifier { ident, .. } if ident.sym == ellipsis => {
+                Err(Exception::syntax(expr.root(scope), None))
             }
-            Syntax::Identifier { ident, span, .. } => {
+            SyntaxKind::Identifier { ident, .. } => {
                 if let Some(binding) = ident.resolve()
                     && let Some((expansion, _)) = env.lookup_pattern_variable(binding)
                 {
                     expansions.insert(binding, expansion);
                     Ok(Self::Variable(binding))
                 } else {
-                    Ok(Self::Wrapped(Syntax::Identifier {
-                        ident: ident.clone(),
-                        span: span.clone(),
-                    }))
+                    Ok(Self::Wrapped(expr.clone()))
                 }
             }
-            wrapped => Ok(Self::Wrapped(wrapped.clone())),
+            SyntaxKind::Wrapped { .. } => Ok(Self::Wrapped(expr.clone())),
         }
     }
 
     pub(crate) fn compile_escaped(
-        expr: &Syntax,
+        scope: &GcScope<'gc>,
+        expr: &Syntax<'gc>,
         env: &Environment,
         expansions: &mut HashMap<Binding, Local>,
     ) -> Result<Self, Exception> {
-        match expr {
-            Syntax::List { list, span, .. } => Ok(Self::new_list(
-                Self::compile_slice_escaped(list, env, expansions)?,
+        match expr.kind() {
+            SyntaxKind::List { list, span } => Ok(Self::new_list(
+                scope,
+                Self::compile_slice_escaped(scope, list, env, expansions)?,
                 span.clone(),
             )),
-            Syntax::Vector { vector, span, .. } => Ok(Self::new_vector(
-                Self::compile_slice_escaped(vector, env, expansions)?,
+            SyntaxKind::Vector { vector, span } => Ok(Self::new_vector(
+                scope,
+                Self::compile_slice_escaped(scope, vector, env, expansions)?,
                 span.clone(),
             )),
-            Syntax::Identifier { ident, span, .. } => {
+            SyntaxKind::Identifier { ident, .. } => {
                 if let Some(binding) = ident.resolve()
                     && let Some((expansion, _)) = env.lookup_pattern_variable(binding)
                 {
                     expansions.insert(binding, expansion);
                     Ok(Self::Variable(binding))
                 } else {
-                    Ok(Self::Wrapped(Syntax::Identifier {
-                        ident: ident.clone(),
-                        span: span.clone(),
-                    }))
+                    Ok(Self::Wrapped(expr.clone()))
                 }
             }
-            wrapped => Ok(Self::Wrapped(wrapped.clone())),
+            SyntaxKind::Wrapped { .. } => Ok(Self::Wrapped(expr.clone())),
         }
     }
 
     fn compile_slice(
-        mut expr: &[Syntax],
+        scope: &GcScope<'gc>,
+        mut expr: &[Syntax<'gc>],
         env: &Environment,
         expansions: &mut HashMap<Binding, Local>,
         ellipsis: Symbol,
@@ -563,19 +609,19 @@ impl Template {
         loop {
             match expr {
                 [] => break,
-                [
-                    template,
-                    Syntax::Identifier {
-                        ident: ellipsis_ident,
-                        ..
-                    },
-                    tail @ ..,
-                ] if ellipsis_ident.sym == ellipsis => {
+                [template, maybe_ellipsis, tail @ ..]
+                    if maybe_ellipsis
+                        .as_ident()
+                        .is_some_and(|ident| ident.sym == ellipsis) =>
+                {
                     let mut compiled = Self::Ellipsis(Box::new(Self::compile_inner(
-                        template, env, expansions, ellipsis,
+                        scope, template, env, expansions, ellipsis,
                     )?));
                     let mut tail = tail;
-                    while matches!(tail.first(), Some(Syntax::Identifier { ident, ..}) if ident.sym == ellipsis)
+                    while tail
+                        .first()
+                        .and_then(Syntax::as_ident)
+                        .is_some_and(|ident| ident.sym == ellipsis)
                     {
                         compiled = Self::Ellipsis(Box::new(compiled));
                         tail = &tail[1..];
@@ -584,7 +630,7 @@ impl Template {
                     expr = tail;
                 }
                 [head, tail @ ..] => {
-                    output.push(Self::compile_inner(head, env, expansions, ellipsis)?);
+                    output.push(Self::compile_inner(scope, head, env, expansions, ellipsis)?);
                     expr = tail;
                 }
             }
@@ -593,13 +639,14 @@ impl Template {
     }
 
     fn compile_slice_escaped(
-        exprs: &[Syntax],
+        scope: &GcScope<'gc>,
+        exprs: &[Syntax<'gc>],
         env: &Environment,
         expansions: &mut HashMap<Binding, Local>,
     ) -> Result<Vec<Self>, Exception> {
         exprs
             .iter()
-            .map(|expr| Self::compile_escaped(expr, env, expansions))
+            .map(|expr| Self::compile_escaped(scope, expr, env, expansions))
             .collect()
     }
 
@@ -616,28 +663,39 @@ impl Template {
         }
     }
 
-    fn expand(&self, env: &MatchEnv) -> Result<Value, Exception> {
+    fn expand(&self, scope: &GcScope<'gc>, env: &MatchEnv<'gc>) -> Result<Value<'gc>, Exception> {
         match self {
             Self::Variable(binding) if let Some(Match::Leaf(syntax)) = env.binds.get(binding) => {
-                Ok(Syntax::unwrap(syntax.clone()))
+                Ok(syntax.unwrap(scope))
             }
-            Self::Wrapped(Syntax::Wrapped { value, .. }) if value.is_null() => Ok(Value::null()),
+            Self::Wrapped(syn) if syn.is_null() => Ok(Value::null()),
             Self::Wrapped(wrapped) => Ok(Value::from(wrapped.clone())),
-            Self::List(items) => Ok(vec_to_improper_list(expand_children(items, env)?)),
-            Self::Vector(items) => Ok(Value::from(expand_children(items, env)?)),
+            Self::List(items) => Ok(vec_to_improper_list(
+                scope,
+                expand_children(scope, items, env)?,
+            )),
+            Self::Vector(items) => Ok(Value::new(scope, expand_children(scope, items, env)?)),
             Self::Variable(_) | Self::Ellipsis(_) => unreachable!(),
         }
     }
 
-    fn expand_ellipsis(&self, env: &MatchEnv) -> Result<Vec<Value>, Exception> {
+    fn expand_ellipsis(
+        &self,
+        scope: &GcScope<'gc>,
+        env: &MatchEnv<'gc>,
+    ) -> Result<Vec<Value<'gc>>, Exception> {
         if let Self::Ellipsis(subtemplate) = self {
-            subtemplate.expand_ellipsis_subtemplate(env)
+            subtemplate.expand_ellipsis_subtemplate(scope, env)
         } else {
-            Ok(vec![self.expand(env)?])
+            Ok(vec![self.expand(scope, env)?])
         }
     }
 
-    fn expand_ellipsis_subtemplate(&self, env: &MatchEnv) -> Result<Vec<Value>, Exception> {
+    fn expand_ellipsis_subtemplate(
+        &self,
+        scope: &GcScope<'gc>,
+        env: &MatchEnv<'gc>,
+    ) -> Result<Vec<Value<'gc>>, Exception> {
         let mut vars = HashSet::default();
         self.variables(&mut vars);
 
@@ -669,55 +727,59 @@ impl Template {
                 sub_env.binds.insert(*var, column[i].clone());
             }
 
-            output.extend(self.expand_ellipsis(&sub_env)?);
+            output.extend(self.expand_ellipsis(scope, &sub_env)?);
         }
         Ok(output)
     }
 }
 
-fn expand_children(items: &[Template], env: &MatchEnv) -> Result<Vec<Value>, Exception> {
+fn expand_children<'gc>(
+    scope: &GcScope<'gc>,
+    items: &[Template<'gc>],
+    env: &MatchEnv<'gc>,
+) -> Result<Vec<Value<'gc>>, Exception> {
     let mut output = Vec::new();
     for item in items {
-        output.extend(item.expand_ellipsis(env)?);
+        output.extend(item.expand_ellipsis(scope, env)?);
     }
     Ok(output)
 }
 
-fn vec_to_improper_list(mut expanded: Vec<Value>) -> Value {
+fn vec_to_improper_list<'gc>(scope: &GcScope<'gc>, mut expanded: Vec<Value<'gc>>) -> Value<'gc> {
     let Some(mut output) = expanded.pop() else {
         return Value::null();
     };
     for expanded in expanded.into_iter().rev() {
-        output = Value::cons(expanded, output);
+        output = Value::cons(scope, expanded, output);
     }
     output
 }
 
-fn check_ellipsis(expr: &Syntax, env: &Environment, ellipsis: Symbol) -> Result<(), Exception> {
-    let binds = match expr {
-        Syntax::List { list, .. } => {
-            if let [
-                Syntax::Identifier {
-                    ident: ellipsis_ident,
-                    ..
-                },
-                template,
-                _,
-            ] = list.as_slice()
-                && ellipsis_ident.sym == ellipsis
+fn check_ellipsis<'gc>(
+    scope: &GcScope<'gc>,
+    expr: &Syntax<'gc>,
+    env: &Environment,
+    ellipsis: Symbol,
+) -> Result<(), Exception> {
+    let binds = match expr.kind() {
+        SyntaxKind::List { list, .. } => {
+            if let [ellipsis_syn, template, _] = list.as_ref()
+                && ellipsis_syn
+                    .as_ident()
+                    .is_some_and(|ident| ident.sym == ellipsis)
             {
                 check_escaped_template(template, env)
             } else {
-                check_subtemplate(list, env, ellipsis)?
+                check_subtemplate(scope, list, env, ellipsis)?
             }
         }
-        Syntax::Vector { vector, .. } => check_subtemplate(vector, env, ellipsis)?,
-        Syntax::Identifier { ident, .. } => {
+        SyntaxKind::Vector { vector, .. } => check_subtemplate(scope, vector, env, ellipsis)?,
+        SyntaxKind::Identifier { ident, .. } => {
             if let Some(binding) = ident.resolve()
                 && let Some((_, depth)) = env.lookup_pattern_variable(binding)
                 && depth != 0
             {
-                return Err(error::too_few_ellipsis(ident.sym, expr));
+                return Err(error::too_few_ellipsis(scope, ident.sym, expr));
             } else {
                 return Ok(());
             }
@@ -726,40 +788,36 @@ fn check_ellipsis(expr: &Syntax, env: &Environment, ellipsis: Symbol) -> Result<
     };
 
     if let Some((sym, _)) = binds.iter().find(|(_, depth)| *depth > 0) {
-        return Err(error::too_few_ellipsis(*sym, expr));
+        return Err(error::too_few_ellipsis(scope, *sym, expr));
     }
     let has_proper_pattern_var = binds.iter().any(|(_, depth)| *depth == 0);
     if !has_proper_pattern_var && let Some((sym, _)) = binds.iter().find(|(_, depth)| *depth < 0) {
-        return Err(error::too_many_ellipsis(*sym, expr));
+        return Err(error::too_many_ellipsis(scope, *sym, expr));
     }
 
     Ok(())
 }
 
-fn check_template(
-    expr: &Syntax,
+fn check_template<'gc>(
+    scope: &GcScope<'gc>,
+    expr: &Syntax<'gc>,
     env: &Environment,
     ellipsis: Symbol,
 ) -> Result<Vec<(Symbol, isize)>, Exception> {
-    match expr {
-        Syntax::List { list, .. } => {
-            if let [
-                Syntax::Identifier {
-                    ident: ellipsis_ident,
-                    ..
-                },
-                template,
-                _,
-            ] = list.as_slice()
-                && ellipsis_ident.sym == ellipsis
+    match expr.kind() {
+        SyntaxKind::List { list, .. } => {
+            if let [ellipsis_syn, template, _] = list.as_ref()
+                && ellipsis_syn
+                    .as_ident()
+                    .is_some_and(|ident| ident.sym == ellipsis)
             {
                 Ok(check_escaped_template(template, env))
             } else {
-                check_subtemplate(list, env, ellipsis)
+                check_subtemplate(scope, list, env, ellipsis)
             }
         }
-        Syntax::Vector { vector, .. } => check_subtemplate(vector, env, ellipsis),
-        Syntax::Identifier { ident, .. } => {
+        SyntaxKind::Vector { vector, .. } => check_subtemplate(scope, vector, env, ellipsis),
+        SyntaxKind::Identifier { ident, .. } => {
             // TODO: Probably should cache these resolves at some point...
             if let Some(binding) = ident.resolve()
                 && let Some((_, depth)) = env.lookup_pattern_variable(binding)
@@ -773,8 +831,9 @@ fn check_template(
     }
 }
 
-fn check_subtemplate(
-    expr: &[Syntax],
+fn check_subtemplate<'gc>(
+    scope: &GcScope<'gc>,
+    expr: &[Syntax<'gc>],
     env: &Environment,
     ellipsis: Symbol,
 ) -> Result<Vec<(Symbol, isize)>, Exception> {
@@ -783,35 +842,38 @@ fn check_subtemplate(
         [template, tail @ ..] => {
             let mut num_ellipsis = 0;
             let mut tail = tail;
-            while matches!(tail.first(), Some(Syntax::Identifier { ident, ..}) if ident.sym == ellipsis)
+            while tail
+                .first()
+                .and_then(Syntax::as_ident)
+                .is_some_and(|ident| ident.sym == ellipsis)
             {
                 num_ellipsis += 1;
                 tail = &tail[1..];
             }
-            let mut patterns = check_template(template, env, ellipsis)?;
+            let mut patterns = check_template(scope, template, env, ellipsis)?;
             if patterns.is_empty() && num_ellipsis > 0 {
-                return Err(error::no_pattern_variables_in_template(template));
+                return Err(error::no_pattern_variables_in_template(scope, template));
             }
             for pattern in &mut patterns {
                 pattern.1 -= num_ellipsis;
             }
-            patterns.extend(check_subtemplate(tail, env, ellipsis)?);
+            patterns.extend(check_subtemplate(scope, tail, env, ellipsis)?);
             Ok(patterns)
         }
     }
 }
 
-fn check_escaped_template(expr: &Syntax, env: &Environment) -> Vec<(Symbol, isize)> {
-    match expr {
-        Syntax::List { list, .. } => list
+fn check_escaped_template(expr: &Syntax<'_>, env: &Environment) -> Vec<(Symbol, isize)> {
+    match expr.kind() {
+        SyntaxKind::List { list, .. } => list
             .iter()
             .flat_map(|template| check_escaped_template(template, env))
             .collect(),
-        Syntax::Vector { vector, .. } => vector
+        SyntaxKind::Vector { vector, .. } => vector
             .iter()
             .flat_map(|template| check_escaped_template(template, env))
             .collect(),
-        Syntax::Identifier { ident, .. } => {
+        SyntaxKind::Identifier { ident, .. } => {
             if let Some(binding) = ident.resolve()
                 && let Some((_, depth)) = env.lookup_pattern_variable(binding)
             {
@@ -825,24 +887,26 @@ fn check_escaped_template(expr: &Syntax, env: &Environment) -> Vec<(Symbol, isiz
 }
 
 #[runtime_fn]
-unsafe extern "C" fn expand_template(
+unsafe extern "C" fn expand_template<'gc>(
     template: *const (),
     expansion_combiner: *const (),
     expansions: *const *const (),
     num_expansions: u32,
-    error: *mut Value,
+    error: *mut Value<'gc>,
+    exec: *mut Execution<'gc>,
 ) -> *const () {
-    let template = unsafe { Value::from_raw_inc_rc(template) };
+    let scope = unsafe { &scope_of(exec) };
+    let template = unsafe { Value::from_raw(template) };
     let template = template.try_to::<Embedded<Template>>().unwrap();
 
-    let expansion_combiner = unsafe { Value::from_raw_inc_rc(expansion_combiner) };
+    let expansion_combiner = unsafe { Value::from_raw(expansion_combiner) };
     let expansion_combiner = expansion_combiner
         .try_to::<Embedded<ExpansionCombiner>>()
         .unwrap();
 
     let envs = (0..num_expansions)
         .map(|i| {
-            let env = unsafe { Value::from_raw_inc_rc(expansions.add(i as usize).read()) };
+            let env = unsafe { Value::from_raw(expansions.add(i as usize).read()) };
             let env = env.try_to::<Embedded<MatchEnv>>().unwrap();
             env.as_ref().clone()
         })
@@ -850,22 +914,26 @@ unsafe extern "C" fn expand_template(
 
     let env = expansion_combiner.combine_envs(&envs);
 
-    match template.expand(&env) {
+    match template.expand(scope, &env) {
         Ok(expanded) => Value::into_raw(expanded),
         Err(exception) => {
-            unsafe { error.write(Value::from(exception)) };
+            unsafe { error.write(Value::new(scope, exception)) };
             Value::into_raw(Value::undefined())
         }
     }
 }
 
 #[runtime_fn]
-unsafe extern "C" fn error_no_patterns_match() -> i64 {
+unsafe extern "C" fn error_no_patterns_match<'gc>(exec: *mut Execution<'gc>) -> i64 {
+    let scope = unsafe { &scope_of(exec) };
     let condition = Exception::error("no patterns match");
-    Value::into_raw(Value::from(condition)) as i64
+    Value::into_raw(Value::new(scope, condition)) as i64
 }
 
 #[define(name = "make-variable-transformer", lib = "(rnrs base builtins (6))")]
-pub fn make_variable_transformer(proc: Procedure) -> Procedure {
-    proc.to_variable_transformer()
+pub fn make_variable_transformer<'gc>(
+    scope: &GcScope<'gc>,
+    proc: Procedure<'gc>,
+) -> Procedure<'gc> {
+    proc.to_variable_transformer(scope)
 }
