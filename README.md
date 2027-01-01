@@ -33,6 +33,40 @@ Scheme-rs is safe, fast, and does not sacrifice modern conveniences.
 
 For embedding scheme-rs in your Rust project, [take a look at the API documentation](https://docs.rs/scheme-rs/latest/scheme_rs/).
 
+A Rust function that Scheme can call has one of two forms. In the first, the whole
+body is one scope of the garbage collector. It cannot run Scheme code, but it can
+end with a tail call. In the second, it can call Scheme:
+
+```rust
+use scheme_rs::{
+    exceptions::Exception,
+    gc::{GcScope, Mutator, RootedValue},
+    proc::{Application, Call, Procedure, RootedProcedure},
+    registry::define,
+    value::Value,
+};
+
+#[define(name = "inc", lib = "(example)")]
+fn inc<'gc>(scope: &GcScope<'gc>, x: Value<'gc>) -> Result<Value<'gc>, Exception> {
+    Ok(Value::new(scope, i64::try_from(x)? + 1))
+}
+
+#[define(name = "apply-to", lib = "(example)")]
+fn apply_to<'gc>(f: Procedure<'gc>, x: Value<'gc>) -> Application<'gc> {
+    Application::new(f, [x])
+}
+
+#[define(name = "apply-and-inc", lib = "(example)")]
+fn apply_and_inc(
+    m: &mut Mutator,
+    f: RootedProcedure,
+    x: RootedValue,
+) -> Result<RootedValue, Exception> {
+    let r = m.call(&f, &[x])?;
+    m.enter(|scope| Ok(Value::new(scope, i64::try_from(r[0].read(scope))? + 1).root(scope)))
+}
+```
+
 For installing scheme-rs as a standalone executable, cargo can be used:
 
 ```console
