@@ -22,16 +22,21 @@
 //! such as when `Number` is a key in a hash table, the [`eqv`](Number::eqv)
 //! method is provided, for which NaNs are treated as equivalent.
 
+mod object;
+
 use crate::{
     Either,
     exceptions::Exception,
-    gc::Trace,
+    gc::{GcScope, Trace},
     lists::iter,
-    ports::{BufferMode, Port, Transcoder},
-    records::Embedded,
+    ports::{Session, poll_immediate, with_text},
     registry::define,
-    syntax::{Span, lex::Lexer},
-    value::{Value, ValueType, is_imm_fixnum, is_imm_flonum},
+    strings::SchemeString,
+    syntax::{
+        Span,
+        lex::{Lexer, Number as LexNumber},
+    },
+    value::{IntoValue, Value, ValueType},
 };
 use malachite::{
     Integer,
@@ -52,12 +57,14 @@ use std::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
-    io::Cursor,
     ops::{Add, Div, Mul, Neg, Rem, Sub},
     sync::Arc,
 };
 
-#[repr(align(16))]
+#[cfg(test)]
+pub(crate) use object::{FloatObject, IntegerObject, SharedObject};
+pub(crate) use object::{IntegerRef, NumberObject, NumberRef};
+
 #[derive(Clone)]
 pub enum NumberInner {
     Simple(SimpleNumber),
@@ -66,11 +73,9 @@ pub enum NumberInner {
 
 #[derive(Clone)]
 pub(crate) enum NumberRepr {
-    /// A 62 bit integer that can be stored without a heap allocation
-    ImmFixnum(i64),
-    /// A 62 bit float that can be stored without a heap allocation
-    ImmFlonum(f64),
-    /// A numerical value that requires a heap allocation
+    Fixnum(i64),
+    Flonum(f64),
+    /// A complex number, a fraction, or an integer that does not fit in an `i64`
     Heap(Arc<NumberInner>),
 }
 
@@ -92,20 +97,18 @@ macro_rules! number_dispatch_method {
 impl Number {
     pub fn as_inner_ref(&self) -> Cow<'_, NumberInner> {
         match &self.0 {
-            NumberRepr::ImmFixnum(fixed) => {
+            NumberRepr::Fixnum(fixed) => {
                 Cow::Owned(NumberInner::Simple(SimpleNumber::Fixnum(*fixed)))
             }
-            NumberRepr::ImmFlonum(flo) => {
-                Cow::Owned(NumberInner::Simple(SimpleNumber::Flonum(*flo)))
-            }
+            NumberRepr::Flonum(flo) => Cow::Owned(NumberInner::Simple(SimpleNumber::Flonum(*flo))),
             NumberRepr::Heap(inner) => Cow::Borrowed(inner.as_ref()),
         }
     }
 
     pub fn as_simple(&self) -> Option<Cow<'_, SimpleNumber>> {
         match &self.0 {
-            NumberRepr::ImmFixnum(fixed) => Some(Cow::Owned(SimpleNumber::Fixnum(*fixed))),
-            NumberRepr::ImmFlonum(flo) => Some(Cow::Owned(SimpleNumber::Flonum(*flo))),
+            NumberRepr::Fixnum(fixed) => Some(Cow::Owned(SimpleNumber::Fixnum(*fixed))),
+            NumberRepr::Flonum(flo) => Some(Cow::Owned(SimpleNumber::Flonum(*flo))),
             NumberRepr::Heap(inner) if let NumberInner::Simple(simple) = inner.as_ref() => {
                 Some(Cow::Borrowed(simple))
             }
@@ -238,11 +241,12 @@ impl Number {
     number_dispatch_method!(acos);
     number_dispatch_method!(atan);
 
+    /// Whether both are the same Rust number. For eq?, see [`Value::eq`].
     #[allow(clippy::should_implement_trait)]
     pub fn eq(&self, rhs: &Number) -> bool {
         match (&self.0, &rhs.0) {
-            (NumberRepr::ImmFixnum(lhs), NumberRepr::ImmFixnum(rhs)) => *lhs == *rhs,
-            (NumberRepr::ImmFlonum(lhs), NumberRepr::ImmFlonum(rhs)) => *lhs == *rhs,
+            (NumberRepr::Fixnum(lhs), NumberRepr::Fixnum(rhs)) => *lhs == *rhs,
+            (NumberRepr::Flonum(lhs), NumberRepr::Flonum(rhs)) => lhs.to_bits() == rhs.to_bits(),
             (NumberRepr::Heap(lhs), NumberRepr::Heap(rhs)) => Arc::ptr_eq(lhs, rhs),
             _ => false,
         }
@@ -270,13 +274,8 @@ impl Number {
 impl From<NumberInner> for Number {
     fn from(value: NumberInner) -> Self {
         match value {
-            NumberInner::Simple(SimpleNumber::Fixnum(fix)) if is_imm_fixnum(fix) => {
-                Self(NumberRepr::ImmFixnum(fix))
-            }
-            NumberInner::Simple(SimpleNumber::Flonum(flo)) if is_imm_flonum(flo) => {
-                Self(NumberRepr::ImmFlonum(flo))
-            }
-            value => Self(NumberRepr::Heap(Arc::new(value))),
+            NumberInner::Simple(simple) => Self::from(simple),
+            NumberInner::Complex(complex) => Self::from(complex),
         }
     }
 }
@@ -287,8 +286,14 @@ where
 {
     fn from(simple_number: T) -> Self {
         match SimpleNumber::from(simple_number) {
-            SimpleNumber::Fixnum(fix) if is_imm_fixnum(fix) => Self(NumberRepr::ImmFixnum(fix)),
-            SimpleNumber::Flonum(flo) if is_imm_flonum(flo) => Self(NumberRepr::ImmFlonum(flo)),
+            SimpleNumber::Fixnum(fix) => Self(NumberRepr::Fixnum(fix)),
+            SimpleNumber::Flonum(flo) => Self(NumberRepr::Flonum(flo)),
+            SimpleNumber::BigInteger(big) if let Ok(fix) = i64::try_from(&big) => {
+                Self(NumberRepr::Fixnum(fix))
+            }
+            SimpleNumber::Rational(ratio) if *ratio.denominator_ref() == 1u32 => Self::from(
+                Integer::from_sign_and_abs(ratio >= 0u32, ratio.into_numerator()),
+            ),
             simple_number => Self(NumberRepr::Heap(Arc::new(NumberInner::Simple(
                 simple_number,
             )))),
@@ -818,7 +823,6 @@ macro_rules! impl_from_large_int {
 }
 
 impl_from_large_int!(u64);
-
 impl_from_large_int!(i128);
 impl_from_large_int!(isize);
 impl_from_large_int!(u128);
@@ -1993,13 +1997,20 @@ pub fn equal(#[rest_args] args: Value) -> Result<bool, Exception> {
     equal_prim(iter(&args))
 }
 
-pub(crate) fn equal_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
+pub(crate) fn equal_prim<'gc>(
+    vals: impl IntoIterator<Item = Value<'gc>>,
+) -> Result<bool, Exception> {
     let mut vals = vals.into_iter();
     if let Some(first) = vals.next() {
-        let first: Number = first.try_to()?;
+        if first.number_ref().is_none() {
+            first.try_to::<Number>()?;
+        }
         for next in vals {
-            let next: Number = next.try_to()?;
-            if !(first == next) {
+            let is_equal = match integers(&first, &next) {
+                Some((first, next)) => first == next,
+                None => first.try_to::<Number>()? == next.try_to()?,
+            };
+            if !is_equal {
                 return Ok(false);
             }
         }
@@ -2007,25 +2018,39 @@ pub(crate) fn equal_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, 
     Ok(true)
 }
 
+/// Both values, if they are big integers.
+fn integers<'a>(lhs: &'a Value, rhs: &'a Value) -> Option<(IntegerRef<'a>, IntegerRef<'a>)> {
+    match (lhs.number_ref()?, rhs.number_ref()?) {
+        (NumberRef::Integer(lhs), NumberRef::Integer(rhs)) => Some((lhs, rhs)),
+        _ => None,
+    }
+}
+
+fn compare(prev: &Value, next: &Value) -> Result<Option<Ordering>, Exception> {
+    if let Some((prev, next)) = integers(prev, next) {
+        return Ok(Some(prev.cmp(&next)));
+    }
+    let prev_num: Number = prev.try_to()?;
+    let next_num: Number = next.try_to()?;
+    if !prev_num.is_real() || !next_num.is_real() {
+        return Err(Exception::type_error("real", "complex"));
+    }
+    Ok(prev_num.partial_cmp(&next_num))
+}
+
 #[define(name = "<", lib = "(rnrs base builtins (6))")]
 pub fn lesser(#[rest_args] args: Value) -> Result<bool, Exception> {
     lesser_prim(iter(&args))
 }
 
-pub(crate) fn lesser_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
+pub(crate) fn lesser_prim<'gc>(
+    vals: impl IntoIterator<Item = Value<'gc>>,
+) -> Result<bool, Exception> {
     let mut vals = vals.into_iter();
     if let Some(head) = vals.next() {
         let mut prev = head;
         for next in vals {
-            let prev_num: Number = prev.try_to()?;
-            let next_num: Number = next.try_to()?;
-            if !prev_num.is_real() {
-                return Err(Exception::type_error("real", "complex"));
-            }
-            if !next_num.is_real() {
-                return Err(Exception::type_error("real", "complex"));
-            }
-            if !matches!(prev_num.partial_cmp(&next_num), Some(Ordering::Less)) {
+            if !matches!(compare(&prev, &next)?, Some(Ordering::Less)) {
                 return Ok(false);
             }
             prev = next;
@@ -2039,22 +2064,14 @@ pub fn greater(#[rest_args] args: Value) -> Result<bool, Exception> {
     greater_prim(iter(&args))
 }
 
-pub(crate) fn greater_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
+pub(crate) fn greater_prim<'gc>(
+    vals: impl IntoIterator<Item = Value<'gc>>,
+) -> Result<bool, Exception> {
     let mut vals = vals.into_iter();
     if let Some(head) = vals.next() {
         let mut prev = head;
         for next in vals {
-            let prev_num: Number = prev.try_to()?;
-            let next_num: Number = next.try_to()?;
-            // This is somewhat less efficient for small numbers but avoids
-            // cloning big ones
-            if !prev_num.is_real() {
-                return Err(Exception::type_error("real", "complex"));
-            }
-            if !next_num.is_real() {
-                return Err(Exception::type_error("real", "complex"));
-            }
-            if !matches!(prev_num.partial_cmp(&next_num), Some(Ordering::Greater)) {
+            if !matches!(compare(&prev, &next)?, Some(Ordering::Greater)) {
                 return Ok(false);
             }
             prev = next;
@@ -2068,21 +2085,15 @@ pub fn lesser_equal(#[rest_args] args: Value) -> Result<bool, Exception> {
     lesser_equal_prim(iter(&args))
 }
 
-pub(crate) fn lesser_equal_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
+pub(crate) fn lesser_equal_prim<'gc>(
+    vals: impl IntoIterator<Item = Value<'gc>>,
+) -> Result<bool, Exception> {
     let mut vals = vals.into_iter();
     if let Some(head) = vals.next() {
         let mut prev = head;
         for next in vals {
-            let prev_num: Number = prev.try_to()?;
-            let next_num: Number = next.try_to()?;
-            if !prev_num.is_real() {
-                return Err(Exception::type_error("real", "complex"));
-            }
-            if !next_num.is_real() {
-                return Err(Exception::type_error("real", "complex"));
-            }
             if !matches!(
-                prev_num.partial_cmp(&next_num),
+                compare(&prev, &next)?,
                 Some(Ordering::Equal | Ordering::Less)
             ) {
                 return Ok(false);
@@ -2098,21 +2109,15 @@ pub fn greater_equal(#[rest_args] args: Value) -> Result<bool, Exception> {
     greater_equal_prim(iter(&args))
 }
 
-pub(crate) fn greater_equal_prim(vals: impl IntoIterator<Item = Value>) -> Result<bool, Exception> {
+pub(crate) fn greater_equal_prim<'gc>(
+    vals: impl IntoIterator<Item = Value<'gc>>,
+) -> Result<bool, Exception> {
     let mut vals = vals.into_iter();
     if let Some(head) = vals.next() {
         let mut prev = head;
         for next in vals {
-            let prev_num: Number = prev.try_to()?;
-            let next_num: Number = next.try_to()?;
-            if !prev_num.is_real() {
-                return Err(Exception::type_error("real", "complex"));
-            }
-            if !next_num.is_real() {
-                return Err(Exception::type_error("real", "complex"));
-            }
             if !matches!(
-                prev_num.partial_cmp(&next_num),
+                compare(&prev, &next)?,
                 Some(Ordering::Equal | Ordering::Greater)
             ) {
                 return Ok(false);
@@ -2158,7 +2163,9 @@ pub fn add(#[rest_args] args: Value) -> Result<Number, Exception> {
     add_prim(iter(&args))
 }
 
-pub(crate) fn add_prim(vals: impl IntoIterator<Item = Value>) -> Result<Number, Exception> {
+pub(crate) fn add_prim<'gc>(
+    vals: impl IntoIterator<Item = Value<'gc>>,
+) -> Result<Number, Exception> {
     let mut vals = vals.into_iter();
     let Some(first) = vals.next() else {
         return Ok(Number::from(0));
@@ -2176,7 +2183,9 @@ pub fn mul(#[rest_args] args: Value) -> Result<Number, Exception> {
     mul_prim(iter(&args))
 }
 
-pub(crate) fn mul_prim(vals: impl IntoIterator<Item = Value>) -> Result<Number, Exception> {
+pub(crate) fn mul_prim<'gc>(
+    vals: impl IntoIterator<Item = Value<'gc>>,
+) -> Result<Number, Exception> {
     let mut vals = vals.into_iter();
     let Some(first) = vals.next() else {
         return Ok(Number::from(1));
@@ -2190,13 +2199,13 @@ pub(crate) fn mul_prim(vals: impl IntoIterator<Item = Value>) -> Result<Number, 
 }
 
 #[define(name = "-", lib = "(rnrs base builtins (6))")]
-pub fn sub(arg1: Value, #[rest_args] args: Value) -> Result<Number, Exception> {
+pub fn sub<'gc>(arg1: Value<'gc>, #[rest_args] args: Value<'gc>) -> Result<Number, Exception> {
     sub_prim(&arg1, iter(&args))
 }
 
-pub(crate) fn sub_prim(
-    val1: &Value,
-    vals: impl IntoIterator<Item = Value>,
+pub(crate) fn sub_prim<'gc>(
+    val1: &Value<'gc>,
+    vals: impl IntoIterator<Item = Value<'gc>>,
 ) -> Result<Number, Exception> {
     let mut val1: Number = val1.try_to()?;
     let mut vals = vals.into_iter().peekable();
@@ -2212,13 +2221,13 @@ pub(crate) fn sub_prim(
 }
 
 #[define(name = "/", lib = "(rnrs base builtins (6))")]
-pub fn div(arg1: Value, #[rest_args] args: Value) -> Result<Number, Exception> {
+pub fn div<'gc>(arg1: Value<'gc>, #[rest_args] args: Value<'gc>) -> Result<Number, Exception> {
     div_prim(&arg1, iter(&args))
 }
 
-pub(crate) fn div_prim(
-    val1: &Value,
-    vals: impl IntoIterator<Item = Value>,
+pub(crate) fn div_prim<'gc>(
+    val1: &Value<'gc>,
+    vals: impl IntoIterator<Item = Value<'gc>>,
 ) -> Result<Number, Exception> {
     let val1: Number = val1.try_to()?;
     let mut vals = vals.into_iter().peekable();
@@ -2277,20 +2286,22 @@ pub fn modulo(x1: SimpleNumber, x2: SimpleNumber) -> Result<SimpleNumber, Except
 }
 
 #[define(name = "numerator", lib = "(rnrs base builtins (6))")]
-pub fn numerator(num: SimpleNumber) -> Value {
+pub fn numerator<'gc>(scope: &GcScope<'gc>, num: SimpleNumber) -> Value<'gc> {
     match num {
-        SimpleNumber::Rational(r) => {
-            Value::from(Integer::from_sign_and_abs(r >= 0i64, r.into_numerator()))
-        }
-        _ => Value::from(num),
+        SimpleNumber::Rational(r) => Value::new(
+            scope,
+            Integer::from_sign_and_abs(r >= 0i64, r.into_numerator()),
+        ),
+        _ => Value::new(scope, num),
     }
 }
 
 #[define(name = "denominator", lib = "(rnrs base builtins (6))")]
-pub fn denominator(num: SimpleNumber) -> Result<Value, Exception> {
+pub fn denominator<'gc>(scope: &GcScope<'gc>, num: SimpleNumber) -> Result<Value<'gc>, Exception> {
     match num {
-        SimpleNumber::Rational(r) => Ok(Value::from(Integer::from(r.into_denominator()))),
-        SimpleNumber::Flonum(r) => Ok(Value::from(
+        SimpleNumber::Rational(r) => Ok(Value::new(scope, Integer::from(r.into_denominator()))),
+        SimpleNumber::Flonum(r) => Ok(Value::new(
+            scope,
             f64::rounding_from(
                 &Rational::try_from_float_simplest(r)
                     .map_err(|_| Exception::error("not a rational"))?
@@ -2299,47 +2310,51 @@ pub fn denominator(num: SimpleNumber) -> Result<Value, Exception> {
             )
             .0,
         )),
-        _ => Ok(Value::from(1)),
+        _ => Ok(Value::new(scope, 1)),
     }
 }
 
 #[define(name = "floor", lib = "(rnrs base builtins (6))")]
-pub fn floor(num: SimpleNumber) -> Value {
+pub fn floor<'gc>(scope: &GcScope<'gc>, num: SimpleNumber) -> Value<'gc> {
     match num {
-        SimpleNumber::Rational(r) => Value::from(Integer::rounding_from(r, RoundingMode::Floor).0),
-        SimpleNumber::Flonum(r) => Value::from(r.floor()),
-        _ => Value::from(num),
+        SimpleNumber::Rational(r) => {
+            Value::new(scope, Integer::rounding_from(r, RoundingMode::Floor).0)
+        }
+        SimpleNumber::Flonum(r) => Value::new(scope, r.floor()),
+        _ => Value::new(scope, num),
     }
 }
 
 #[define(name = "ceiling", lib = "(rnrs base builtins (6))")]
-pub fn ceiling(num: SimpleNumber) -> Value {
+pub fn ceiling<'gc>(scope: &GcScope<'gc>, num: SimpleNumber) -> Value<'gc> {
     match num {
         SimpleNumber::Rational(r) => {
-            Value::from(Integer::rounding_from(r, RoundingMode::Ceiling).0)
+            Value::new(scope, Integer::rounding_from(r, RoundingMode::Ceiling).0)
         }
-        SimpleNumber::Flonum(r) => Value::from(r.ceil()),
-        _ => Value::from(num),
+        SimpleNumber::Flonum(r) => Value::new(scope, r.ceil()),
+        _ => Value::new(scope, num),
     }
 }
 
 #[define(name = "truncate", lib = "(rnrs base builtins (6))")]
-pub fn truncate(num: SimpleNumber) -> Value {
+pub fn truncate<'gc>(scope: &GcScope<'gc>, num: SimpleNumber) -> Value<'gc> {
     match num {
-        SimpleNumber::Rational(r) => Value::from(Integer::rounding_from(r, RoundingMode::Down).0),
-        SimpleNumber::Flonum(r) => Value::from(r.trunc()),
-        _ => Value::from(num),
+        SimpleNumber::Rational(r) => {
+            Value::new(scope, Integer::rounding_from(r, RoundingMode::Down).0)
+        }
+        SimpleNumber::Flonum(r) => Value::new(scope, r.trunc()),
+        _ => Value::new(scope, num),
     }
 }
 
 #[define(name = "round", lib = "(rnrs base builtins (6))")]
-pub fn round(num: SimpleNumber) -> Value {
+pub fn round<'gc>(scope: &GcScope<'gc>, num: SimpleNumber) -> Value<'gc> {
     match num {
         SimpleNumber::Rational(r) => {
-            Value::from(Integer::rounding_from(r, RoundingMode::Nearest).0)
+            Value::new(scope, Integer::rounding_from(r, RoundingMode::Nearest).0)
         }
-        SimpleNumber::Flonum(r) => Value::from(r.round_ties_even()),
-        _ => Value::from(num),
+        SimpleNumber::Flonum(r) => Value::new(scope, r.round_ties_even()),
+        _ => Value::new(scope, num),
     }
 }
 
@@ -2426,11 +2441,11 @@ pub fn make_polar(x1: SimpleNumber, x2: SimpleNumber) -> ComplexNumber {
 }
 
 #[define(name = "real-part", lib = "(rnrs base builtins (6))")]
-pub fn real_part(num: Number) -> Value {
+pub fn real_part<'gc>(scope: &GcScope<'gc>, num: Number) -> Value<'gc> {
     if let Some(complex) = num.as_complex() {
-        Value::from(complex.re.clone())
+        Value::new(scope, complex.re.clone())
     } else {
-        Value::from(num)
+        Value::new(scope, num)
     }
 }
 
@@ -2444,11 +2459,11 @@ pub fn imag_part(num: Number) -> SimpleNumber {
 }
 
 #[define(name = "magnitude", lib = "(rnrs base builtins (6))")]
-pub fn magnitude(num: Number) -> Value {
+pub fn magnitude<'gc>(scope: &GcScope<'gc>, num: Number) -> Value<'gc> {
     match &*num.as_inner_ref() {
-        NumberInner::Complex(complex) => Value::from(complex.magnitude()),
-        NumberInner::Simple(SimpleNumber::Flonum(r)) => Value::from(r.abs()),
-        NumberInner::Simple(simple) => Value::from(simple.abs()),
+        NumberInner::Complex(complex) => Value::new(scope, complex.magnitude()),
+        NumberInner::Simple(SimpleNumber::Flonum(r)) => Value::new(scope, r.abs()),
+        NumberInner::Simple(simple) => Value::new(scope, simple.abs()),
     }
 }
 
@@ -2475,9 +2490,12 @@ pub fn number_to_string(
     })
 }
 
-#[maybe_async]
 #[define(name = "string->number", lib = "(rnrs base builtins (6))")]
-pub fn string_to_number(s: Embedded<String>, radix: Option<u32>) -> Result<Value, Exception> {
+pub fn string_to_number<'gc>(
+    s: SchemeString<'gc>,
+    radix: Option<u32>,
+    scope: &GcScope<'gc>,
+) -> Result<Value<'gc>, Exception> {
     let radix = match radix {
         None => 10,
         Some(radix) => match radix {
@@ -2491,34 +2509,28 @@ pub fn string_to_number(s: Embedded<String>, radix: Option<u32>) -> Result<Value
     };
 
     // TODO: This is not ideal
-    let bytes = Cursor::new(s.as_bytes().to_vec());
-    let port = Port::new("", bytes, BufferMode::Block, Some(Transcoder::native()));
-    let info = &port.0.info;
-    #[cfg(not(feature = "async"))]
-    let mut data = port.0.data.lock().unwrap();
-    #[cfg(feature = "tokio")]
-    let mut data = port.0.data.lock().await;
-    let mut lexer = Lexer::new(&mut data, info, Span::default());
-    let Some(number) = maybe_await!(lexer.number(radix)).ok().flatten() else {
-        return Ok(Value::from(false));
-    };
+    let number = with_text(scope, s.as_bytes().to_vec(), |session| {
+        poll_immediate(lex_number(session, radix))
+    });
 
-    if maybe_await!(lexer.take()).ok().flatten().is_some() {
-        return Ok(Value::from(false));
-    }
+    Ok(number
+        .and_then(|number| Number::try_from(number).ok())
+        .into_value(scope))
+}
 
-    let Ok(number) = Number::try_from(number) else {
-        return Ok(Value::from(false));
-    };
-
-    Ok(Value::from(number))
+#[maybe_async]
+fn lex_number(session: Session<'_>, radix: u32) -> Option<LexNumber> {
+    let mut lexer = Lexer::new(session, Span::default());
+    let number = maybe_await!(lexer.number(radix)).ok()??;
+    let rest = maybe_await!(lexer.take()).ok().flatten();
+    rest.is_none().then_some(number)
 }
 
 /// R6RS Fixnums
 pub struct Fixnum(pub i64);
 
-impl From<&Value> for Option<Fixnum> {
-    fn from(value: &Value) -> Option<Fixnum> {
+impl<'gc> From<&Value<'gc>> for Option<Fixnum> {
+    fn from(value: &Value<'gc>) -> Option<Fixnum> {
         if let Some(num) = value.cast::<Number>()
             && let NumberInner::Simple(simple) = &*num.as_inner_ref()
             && let SimpleNumber::Fixnum(fixnum) = simple
@@ -2530,10 +2542,10 @@ impl From<&Value> for Option<Fixnum> {
     }
 }
 
-impl TryFrom<&Value> for Fixnum {
+impl<'gc> TryFrom<&Value<'gc>> for Fixnum {
     type Error = Exception;
 
-    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+    fn try_from(value: &Value<'gc>) -> Result<Self, Self::Error> {
         if let Some(num) = value.cast::<Number>()
             && let NumberInner::Simple(simple) = &*num.as_inner_ref()
             && let SimpleNumber::Fixnum(fixnum) = simple
@@ -2568,8 +2580,8 @@ pub fn greatest_fixnum() -> i64 {
 /// R6RS Flonums
 pub struct Flonum(pub f64);
 
-impl From<&Value> for Option<Flonum> {
-    fn from(value: &Value) -> Option<Flonum> {
+impl<'gc> From<&Value<'gc>> for Option<Flonum> {
+    fn from(value: &Value<'gc>) -> Option<Flonum> {
         if let Some(num) = value.cast::<Number>()
             && let NumberInner::Simple(simple) = &*num.as_inner_ref()
             && let SimpleNumber::Flonum(flonum) = simple
@@ -2581,10 +2593,10 @@ impl From<&Value> for Option<Flonum> {
     }
 }
 
-impl TryFrom<&Value> for Flonum {
+impl<'gc> TryFrom<&Value<'gc>> for Flonum {
     type Error = Exception;
 
-    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+    fn try_from(value: &Value<'gc>) -> Result<Self, Self::Error> {
         if let Some(num) = value.cast::<Number>()
             && let NumberInner::Simple(simple) = &*num.as_inner_ref()
             && let SimpleNumber::Flonum(flonum) = simple
@@ -2694,28 +2706,30 @@ mod tests {
     use std::hash::DefaultHasher;
 
     use super::*;
-    use crate::env::TopLevelEnvironment;
+    use crate::{env::TopLevelEnvironment, gc::Mutator, runtime::Runtime};
 
     const EDGES: [i64; 8] = [0, 1, -1, -32, -256, i64::MIN, i64::MIN + 1, i64::MAX];
 
-    fn eval(env: &TopLevelEnvironment, code: &str) -> String {
-        let values = env.eval(true, code).unwrap();
-        values[0].to_string()
+    fn eval(m: &mut Mutator, env: &TopLevelEnvironment, code: &str) -> String {
+        let values = env.eval(m, true, code).unwrap();
+        m.enter(|scope| values[0].read(scope).to_string())
     }
 
-    fn for_each_edge(check: impl Fn(&TopLevelEnvironment, i64, &str)) {
+    /// `check` gets the code of each edge as a literal and as a computed number.
+    fn for_each_edge(check: impl Fn(&mut Mutator, &TopLevelEnvironment, i64, &str)) {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
-        env.eval(true, "(import (rnrs)) (define big (expt 10 30))")
+        env.eval(m, true, "(import (rnrs)) (define big (expt 10 30))")
             .unwrap();
         for n in EDGES {
-            check(&env, n, &n.to_string());
-            check(&env, n, &format!("(- (+ big {n}) big)"));
+            check(m, &env, n, &n.to_string());
+            check(m, &env, n, &format!("(- (+ big {n}) big)"));
         }
     }
 
     #[test]
     fn an_integer_is_printed_with_its_sign_in_each_radix() {
-        for_each_edge(|env, n, code| {
+        for_each_edge(|m, env, n, code| {
             let (sign, abs) = (if n < 0 { "-" } else { "" }, n.unsigned_abs());
             for (radix, digits) in [
                 (2, format!("{abs:b}")),
@@ -2723,28 +2737,41 @@ mod tests {
                 (10, format!("{abs}")),
                 (16, format!("{abs:X}")),
             ] {
-                let printed = eval(env, &format!("(number->string {code} {radix})"));
-                assert_eq!(printed, format!("{sign}{digits}"), "{code} radix {radix}");
+                let printed = eval(m, env, &format!("(number->string {code} {radix})"));
+                assert_eq!(printed, format!("{sign}{digits}"), "{code}");
             }
         });
     }
 
     #[test]
-    fn each_integer_converts_only_within_range() {
-        for_each_edge(|env, n, code| {
-            let value = env.eval(true, code).unwrap().pop().unwrap();
-            macro_rules! check {
-                ($($ty:ident),*) => {
-                    $(
-                        let expected = $ty::try_from(n).ok();
-                        assert_eq!(value.cast::<$ty>(), expected, "{code}");
-                        assert_eq!(value.try_to::<$ty>().ok(), expected, "{code}");
-                    )*
+    fn a_conversion_checks_the_range() {
+        for_each_edge(|m, env, n, code| {
+            let value = env.eval(m, true, code).unwrap().remove(0);
+            m.enter(|scope| {
+                let value = value.read(scope);
+                macro_rules! check {
+                    ($($ty:ident),*) => {
+                        $(
+                            let expected = $ty::try_from(n).ok();
+                            assert_eq!(value.cast::<$ty>(), expected, "{code}");
+                            assert_eq!(value.try_to::<$ty>().ok(), expected, "{code}");
+                        )*
+                    };
+                }
+                check!(
+                    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
+                );
+            });
+        });
+        for_each_edge(|m, env, n, code| {
+            if n < 0 {
+                let Err(error) = env.eval(m, true, &format!("(make-vector {code} 0)")) else {
+                    panic!("a vector of {n} elements");
                 };
+                let expected = format!("cannot represent '{n}' as usize");
+                let error = format!("{error:?}");
+                assert!(error.contains(&expected), "{error}");
             }
-            check!(
-                u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
-            );
         });
     }
 
@@ -2759,24 +2786,24 @@ mod tests {
 
     #[test]
     fn an_exponent_can_be_each_integer() {
-        for_each_edge(|env, n, code| {
-            assert_eq!(eval(env, &format!("(expt 1 {code})")), "1");
+        for_each_edge(|m, env, n, code| {
+            assert_eq!(eval(m, env, &format!("(expt 1 {code})")), "1");
             let expected = if n % 2 == 0 { "1" } else { "-1" };
-            assert_eq!(eval(env, &format!("(expt -1 {code})")), expected);
+            assert_eq!(eval(m, env, &format!("(expt -1 {code})")), expected);
         });
-        for_each_edge(|env, n, code| {
+        for_each_edge(|m, env, n, code| {
             if (-256..0).contains(&n) {
                 let is_right = format!("(= (* (expt 2 {code}) (expt 2 {})) 1)", -n);
-                assert_eq!(eval(env, &is_right), "#t");
+                assert_eq!(eval(m, env, &is_right), "#t");
             }
         });
     }
 
     #[test]
     fn a_zero_is_the_imaginary_part_with_a_plus() {
-        for_each_edge(|env, n, code| {
+        for_each_edge(|m, env, n, code| {
             let sign = if n < 0 { "" } else { "+" };
-            let printed = eval(env, &format!("(make-rectangular 2 {code})"));
+            let printed = eval(m, env, &format!("(make-rectangular 2 {code})"));
             if n == 0 {
                 assert_eq!(printed, "2");
                 assert_eq!(
@@ -2787,8 +2814,8 @@ mod tests {
                     format!("{}", ComplexNumber::new((-4).into(), 0.into()).sqrt()),
                     "0+2.0i"
                 );
-                assert_eq!(eval(env, "(make-rectangular 2 0.0)"), "2+0.0i");
-                assert_eq!(eval(env, "(sqrt (make-rectangular -4 0.0))"), "0+2.0i");
+                assert_eq!(eval(m, env, "(make-rectangular 2 0.0)"), "2+0.0i");
+                assert_eq!(eval(m, env, "(sqrt (make-rectangular -4 0.0))"), "0+2.0i");
             } else {
                 assert_eq!(printed, format!("2{sign}{n}i"));
             }
@@ -2804,6 +2831,72 @@ mod tests {
         ] {
             assert!(Integer::try_from(negated).unwrap() == expected);
         }
+    }
+
+    #[test]
+    fn a_big_integer_is_compared_with_each_kind_of_number() {
+        let big = || SimpleNumber::from(Integer::from(10).pow(30));
+        let half = SimpleNumber::from(Rational::from_unsigneds(1u32, 2));
+        let simple = |number: SimpleNumber| Number::from(number);
+        let complex = |re, im| Number::from(ComplexNumber::new(re, im));
+        let cases = [
+            (simple(1.into()), Some(Ordering::Greater)),
+            (simple(1e29.into()), Some(Ordering::Greater)),
+            (simple(1e300.into()), Some(Ordering::Less)),
+            // The float next to 10^30 is not 10^30.
+            (
+                simple(1e30.into()),
+                10i128.pow(30).partial_cmp(&(1e30 as i128)),
+            ),
+            (simple(f64::INFINITY.into()), Some(Ordering::Less)),
+            (simple(f64::NEG_INFINITY.into()), Some(Ordering::Greater)),
+            (simple(f64::NAN.into()), None),
+            (simple(&big() + &half), Some(Ordering::Less)),
+            (simple(&big() - &half), Some(Ordering::Greater)),
+            (complex(big(), 0.into()), Some(Ordering::Equal)),
+        ];
+        Runtime::handle().mutator().enter(|scope| {
+            let value = Value::new(scope, big());
+            for (other, order) in cases {
+                let name = other.to_string();
+                let other = Value::new(scope, other);
+                for (args, order) in [
+                    ([value, other], order),
+                    ([other, value], order.map(Ordering::reverse)),
+                ] {
+                    let is = |expected: fn(Ordering) -> bool| order.is_some_and(expected);
+                    let args = || args;
+                    assert_eq!(equal_prim(args()).unwrap(), is(Ordering::is_eq), "{name}");
+                    assert_eq!(lesser_prim(args()).unwrap(), is(Ordering::is_lt), "{name}");
+                    assert_eq!(greater_prim(args()).unwrap(), is(Ordering::is_gt), "{name}");
+                    assert_eq!(
+                        lesser_equal_prim(args()).unwrap(),
+                        is(Ordering::is_le),
+                        "{name}"
+                    );
+                    assert_eq!(
+                        greater_equal_prim(args()).unwrap(),
+                        is(Ordering::is_ge),
+                        "{name}"
+                    );
+                }
+            }
+            let complex_zero = Value::new(scope, complex(big(), 0.0.into()));
+            for args in [[value, complex_zero], [complex_zero, value]] {
+                assert!(equal_prim(args).unwrap());
+                assert!(lesser_prim(args).is_err() && greater_equal_prim(args).is_err());
+            }
+            let complex = Value::new(scope, complex(big(), 1.into()));
+            for args in [[value, complex], [complex, value]] {
+                assert!(!equal_prim(args).unwrap());
+                assert!(lesser_prim(args).is_err() && greater_equal_prim(args).is_err());
+            }
+            let null = Value::null();
+            assert!(equal_prim([value]).unwrap());
+            assert!(equal_prim([null]).is_err());
+            assert!(equal_prim([value, null]).is_err());
+            assert!(equal_prim([null, value]).is_err());
+        });
     }
 
     #[test]
@@ -2825,8 +2918,9 @@ mod tests {
         assert!(nan_a.eqv(&nan_b));
         assert_eq!(eqv_hash(&nan_a), eqv_hash(&nan_b));
 
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
-        env.eval(true, "(import (rnrs))").unwrap();
+        env.eval(m, true, "(import (rnrs))").unwrap();
         for (expr, expected) in [
             ("(eqv? 0.0 -0.0)", "#f"),
             ("(eqv? 0.0 0.0)", "#t"),
@@ -2837,14 +2931,16 @@ mod tests {
             ("(eqv? 1/2 0.5)", "#f"),
             ("(eqv? (expt 2 100) (inexact (expt 2 100)))", "#f"),
         ] {
-            assert_eq!(eval(&env, expr), expected, "{expr}");
+            assert_eq!(eval(m, &env, expr), expected, "{expr}");
         }
     }
 
     #[test]
     fn complex_with_exact_zero_imag_collapses_to_real() {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
         env.eval(
+            m,
             true,
             "(import (rnrs))
              (define (eqv-matches? a b)
@@ -2869,7 +2965,7 @@ mod tests {
             "(real? (+ 1+1i 1-1i))",
             "(eqv? (+ 1+1i 1-1i) 2)",
         ] {
-            assert_eq!(eval(&env, expr), "#t", "{expr}");
+            assert_eq!(eval(m, &env, expr), "#t", "{expr}");
         }
         for expr in [
             "(real? (make-rectangular 3.0 0.0))",
@@ -2880,14 +2976,15 @@ mod tests {
             "(eqv? (make-rectangular 3 0.0) 3)",
             "(eqv? 3.0+0.0i 3.0-0.0i)",
         ] {
-            assert_eq!(eval(&env, expr), "#f", "{expr}");
+            assert_eq!(eval(m, &env, expr), "#f", "{expr}");
         }
     }
 
     #[test]
     fn exact_expt_bounds_large_results_and_handles_unit_bases() {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
-        env.eval(true, "(import (rnrs))").unwrap();
+        env.eval(m, true, "(import (rnrs))").unwrap();
         for expr in [
             "(expt 1/2 (expt 2 60))",
             "(expt 1/2 (- (expt 2 60)))",
@@ -2906,7 +3003,7 @@ mod tests {
             "(expt (expt 2 100) (expt 2 100))",
             "(expt (expt 2 100) (- (expt 2 100)))",
         ] {
-            assert!(env.eval(true, expr).is_err(), "{expr}");
+            assert!(env.eval(m, true, expr).is_err(), "{expr}");
         }
         for (expr, expected) in [
             ("(expt 1 (expt 2 100))", "1"),
@@ -2918,21 +3015,23 @@ mod tests {
             ("(expt 1/2 10)", "1/1024"),
             ("(expt 1/2 -10)", "1024"),
         ] {
-            assert_eq!(eval(&env, expr), expected, "{expr}");
+            assert_eq!(eval(m, &env, expr), expected, "{expr}");
         }
     }
 
     #[test]
     fn exact_integer_sqrt_rejects_negative_integers() {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
-        env.eval(true, "(import (rnrs))").unwrap();
-        assert!(env.eval(true, "(exact-integer-sqrt -1)").is_err());
+        env.eval(m, true, "(import (rnrs))").unwrap();
+        assert!(env.eval(m, true, "(exact-integer-sqrt -1)").is_err());
         assert!(
-            env.eval(true, "(exact-integer-sqrt (- (expt 2 100)))")
+            env.eval(m, true, "(exact-integer-sqrt (- (expt 2 100)))")
                 .is_err()
         );
         assert_eq!(
             eval(
+                m,
                 &env,
                 "(call-with-values (lambda () (exact-integer-sqrt 0)) list)"
             ),
@@ -2940,6 +3039,7 @@ mod tests {
         );
         assert_eq!(
             eval(
+                m,
                 &env,
                 "(call-with-values (lambda () (exact-integer-sqrt 11)) list)"
             ),
@@ -2949,8 +3049,9 @@ mod tests {
 
     #[test]
     fn imag_part_magnitude_and_zero_pow_nan_match_r6rs() {
+        let m = &mut Runtime::handle().mutator();
         let env = TopLevelEnvironment::new_repl();
-        env.eval(true, "(import (rnrs))").unwrap();
+        env.eval(m, true, "(import (rnrs))").unwrap();
         for (expr, expected) in [
             ("(imag-part 3)", "0"),
             ("(imag-part 3.0)", "0"),
@@ -2967,7 +3068,7 @@ mod tests {
             ("(nan? (expt 0 (- +nan.0)))", "#t"),
             ("(nan? (expt 0.0 +nan.0))", "#t"),
         ] {
-            assert_eq!(eval(&env, expr), expected, "{expr}");
+            assert_eq!(eval(m, &env, expr), expected, "{expr}");
         }
     }
 }

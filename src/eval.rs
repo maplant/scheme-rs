@@ -5,50 +5,63 @@ use scheme_rs_macros::{maybe_async, maybe_await};
 use crate::{
     HashSet,
     ast::{Expression, ImportSet, ParseContext, discard_for},
-    cps::compile::Compiler,
+    cps::compile::evaluate,
     env::{Environment, TopLevelEnvironment},
     exceptions::Exception,
-    proc::{Application, Args, ContBarrier},
+    gc::{Mutator, Rooted, RootedType, RootedValue},
+    lists::iter,
     records::Embedded,
     registry::define,
-    runtime::Runtime,
     syntax::{Span, Syntax},
     value::Value,
 };
 
+impl RootedType for Environment {
+    type Scoped<'gc> = Embedded<'gc, Environment>;
+}
+
 #[maybe_async]
 #[define(name = "eval", lib = "(rnrs eval (6))")]
 pub fn eval(
-    expression: Value,
-    environment: Embedded<Environment>,
-    barrier: &mut ContBarrier<'_>,
-) -> Result<Application, Exception> {
-    let env = environment;
-    let expr = Syntax::datum_to_syntax(&env.get_scope_set(), expression, &Span::default());
+    m: &mut Mutator,
+    expression: RootedValue,
+    environment: Rooted<Environment>,
+) -> Result<Vec<RootedValue>, Exception> {
+    let (env, expr) = m.enter(|scope| {
+        let env = environment.read(scope).as_ref().clone();
+        let expr = Syntax::datum_to_syntax(
+            scope,
+            &env.get_scope_set(),
+            expression.read(scope),
+            &Span::default(),
+        )
+        .root(scope);
+        (env, expr)
+    });
     let ctxt = ParseContext::new(false);
     let mut mutable_vars = HashSet::default();
-    let expr = maybe_await!(Expression::parse(&ctxt, expr, &env, &mut mutable_vars))?;
-    let result = maybe_await!(Compiler::new(mutable_vars).compile(Runtime::handle(), &expr))?;
-    Ok(barrier.call_cont(Args::pack(result)))
+    let expr = maybe_await!(Expression::parse(m, &ctxt, expr, &env, &mut mutable_vars))?;
+    maybe_await!(evaluate(m, mutable_vars, &expr))
 }
 
 #[maybe_async]
 #[define(name = "environment", lib = "(rnrs eval (6))")]
 pub fn environment(
-    #[rest_args] import_spec: Value,
-    barrier: &mut ContBarrier<'_>,
-) -> Result<Application, Exception> {
+    m: &mut Mutator,
+    #[rest_args] import_spec: RootedValue,
+) -> Result<RootedValue, Exception> {
     let env = Environment::Top(TopLevelEnvironment::new_repl());
     let scope_set = env.get_scope_set();
-    let import_sets = crate::lists::iter(&import_spec)
-        .map(|spec| {
-            let syntax = Syntax::datum_to_syntax(&scope_set, spec, &Span::default());
-            ImportSet::parse(discard_for(&syntax))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let import_sets = m.enter(|scope| {
+        iter(&import_spec.read(scope))
+            .map(|spec| {
+                let syntax = Syntax::datum_to_syntax(scope, &scope_set, spec, &Span::default());
+                ImportSet::parse(scope, discard_for(&syntax))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
     for import_set in import_sets {
-        maybe_await!(env.import(import_set))?;
+        maybe_await!(env.import_set(m, import_set))?;
     }
-    let env = Value::from(env);
-    Ok(barrier.call_cont(Args::pack([env])))
+    Ok(m.enter(|scope| Value::new(scope, env).root(scope)))
 }
