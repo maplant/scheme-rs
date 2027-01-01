@@ -31,6 +31,8 @@ use crate::{
     HashSet,
     ast::Definitions,
     exceptions::{Exception, Message as SchemeMessage, PrettyCondition, SyntaxViolation},
+    gc::{GcScope, Mutator},
+    runtime::Runtime,
     syntax::{Span, lex::LexerError, parse::ParseSyntaxError},
 };
 
@@ -90,6 +92,7 @@ pub fn start(config: LspConfig) -> Result<(), LspError> {
 
 #[maybe_async]
 fn event_loop(connection: Connection, config: LspConfig) -> Result<(), LspError> {
+    let m = &mut Runtime::handle().mutator();
     let mut documents = HashMap::<Uri, String>::default();
 
     for msg in &connection.receiver {
@@ -98,7 +101,7 @@ fn event_loop(connection: Connection, config: LspConfig) -> Result<(), LspError>
                 if connection.handle_shutdown(&req)? {
                     return Ok(());
                 }
-                maybe_await!(handle_request(&connection, config, &documents, req))?;
+                maybe_await!(handle_request(m, &connection, config, &documents, req))?;
             }
             Message::Response(_) => {}
             Message::Notification(notification) => match notification.method.as_str() {
@@ -109,6 +112,7 @@ fn event_loop(connection: Connection, config: LspConfig) -> Result<(), LspError>
                         params.text_document.text.clone(),
                     );
                     maybe_await!(publish_diagnostics(
+                        m,
                         &connection,
                         config,
                         params.text_document.uri,
@@ -120,10 +124,11 @@ fn event_loop(connection: Connection, config: LspConfig) -> Result<(), LspError>
                     if let Some(change) = params.content_changes.first() {
                         documents.insert(params.text_document.uri.clone(), change.text.clone());
                         maybe_await!(publish_diagnostics(
+                            m,
                             &connection,
                             config,
                             params.text_document.uri,
-                            &change.text
+                            &change.text,
                         ))?;
                     }
                 }
@@ -141,6 +146,7 @@ fn event_loop(connection: Connection, config: LspConfig) -> Result<(), LspError>
 
 #[maybe_async]
 fn handle_request(
+    m: &mut Mutator,
     connection: &Connection,
     config: LspConfig,
     documents: &HashMap<Uri, String>,
@@ -154,6 +160,7 @@ fn handle_request(
             let uri = params.text_document_position.text_document.uri;
             let completions = if let Some(text) = documents.get(&uri) {
                 maybe_await!(completions_for_document(
+                    m,
                     &uri,
                     text,
                     params.text_document_position.position,
@@ -173,6 +180,7 @@ fn handle_request(
             let uri = params.text_document_position_params.text_document.uri;
             let hover = if let Some(text) = documents.get(&uri) {
                 maybe_await!(hover_for_document(
+                    m,
                     config,
                     &uri,
                     text,
@@ -204,12 +212,13 @@ fn handle_request(
 
 #[maybe_async]
 fn publish_diagnostics(
+    m: &mut Mutator,
     connection: &Connection,
     config: LspConfig,
     uri: Uri,
     text: &str,
 ) -> Result<(), LspError> {
-    let diagnostics = maybe_await!(diagnostics_for_document(config, &uri, text));
+    let diagnostics = maybe_await!(diagnostics_for_document(m, config, &uri, text));
     connection
         .sender
         .send(Message::Notification(Notification::new(
@@ -226,8 +235,13 @@ fn publish_diagnostics(
 }
 
 #[maybe_async]
-fn diagnostics_for_document(config: LspConfig, uri: &Uri, text: &str) -> Vec<Diagnostic> {
-    let (form, env) = match parse_document(uri, text) {
+fn diagnostics_for_document(
+    m: &mut Mutator,
+    config: LspConfig,
+    uri: &Uri,
+    text: &str,
+) -> Vec<Diagnostic> {
+    let (form, env) = match parse_document(m, uri, text) {
         Ok(context) => context,
         Err(err) => return vec![diagnostic_from_parse_error(err, text)],
     };
@@ -236,17 +250,18 @@ fn diagnostics_for_document(config: LspConfig, uri: &Uri, text: &str) -> Vec<Dia
         return Vec::new();
     }
 
-    if let Err(err) = maybe_await!(import_visible_libraries(&form, &env)) {
-        return vec![diagnostic_from_exception(err, text)];
+    if let Err(err) = maybe_await!(import_visible_libraries(m, &form, &env)) {
+        return vec![m.enter(|scope| diagnostic_from_exception(scope, err, text))];
     }
 
     match maybe_await!(Definitions::parse_lib_body(
+        m,
         &form,
         &env,
         &mut HashSet::default()
     )) {
         Ok(_) => Vec::new(),
-        Err(err) => vec![diagnostic_from_exception(err, text)],
+        Err(err) => vec![m.enter(|scope| diagnostic_from_exception(scope, err, text))],
     }
 }
 
@@ -259,15 +274,15 @@ fn diagnostic_from_parse_error(err: ParseSyntaxError, text: &str) -> Diagnostic 
     )
 }
 
-fn diagnostic_from_exception(err: Exception, text: &str) -> Diagnostic {
+fn diagnostic_from_exception(scope: &GcScope<'_>, err: Exception, text: &str) -> Diagnostic {
     let range = err
-        .condition::<SyntaxViolation>()
+        .condition::<SyntaxViolation>(scope)
         .ok()
         .flatten()
         .map(|syntax| token_range(text, &syntax.span()))
         .unwrap_or_else(|| eof_range(text));
     let message = err
-        .condition::<SchemeMessage>()
+        .condition::<SchemeMessage>(scope)
         .ok()
         .flatten()
         .map(|message| message.message.clone())

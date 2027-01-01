@@ -10,6 +10,7 @@ use cranelift::{
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 use indexmap::IndexMap;
+use scheme_rs_gc::safepoint_flag;
 use std::{array, mem, ptr::NonNull};
 
 use crate::{
@@ -17,8 +18,11 @@ use crate::{
         Value as CpsValue,
         analysis::{Escaping, FreeVariables, Liveness, closed_lambdas},
     },
+    gc::Mutator,
+    lists::{PAIR_CAR_OFFSET, PAIR_CDR_OFFSET},
     proc::{
-        ContBarrier, FuncPtr, ProcDebugInfo, Procedure, ProcedureInner, ReturnAddress, UserPtr,
+        Execution, FuncPtr, ProcDebugInfo, Procedure, ProcedureInner, ReturnAddress,
+        RootedProcedure, UserPtr,
     },
     runtime::Runtime,
     stack::StackRecord,
@@ -92,22 +96,21 @@ impl LiveValues {
 pub(crate) struct RuntimeFunctions {
     apply: FuncId,
     halt: FuncId,
+    park: FuncId,
     make_user: FuncId,
     raise_wrong_num_args: FuncId,
     tail_callable: FuncId,
+    eq_slow: FuncId,
     pop_env: FuncId,
     push_env: FuncId,
     call_continuation: FuncId,
     pop_return_address: FuncId,
     patch_env_slot: FuncId,
-    unroot_proc: FuncId,
     alloc_cell: FuncId,
-    read_cell: FuncId,
     store: FuncId,
     error_unbound_variable: FuncId,
-    clonev: FuncId,
-    dropv: FuncId,
     raise_rt: FuncId,
+    call_slow: FuncId,
 
     // Syntax primops:
     matches: FuncId,
@@ -144,14 +147,14 @@ pub(crate) struct RuntimeFunctions {
     lesser_equal: FuncId,
 }
 
-pub(crate) type JitContEntryFn = extern "C" fn(
+pub(crate) type JitContEntryFn = for<'gc> extern "C" fn(
     ret_addr: ReturnAddress,
-    arg1: RuntimeValue,
-    arg2: RuntimeValue,
-    arg3: RuntimeValue,
-    arg4: RuntimeValue,
-    argn: RuntimeValue,
-    barrier: &mut ContBarrier<'_>,
+    arg1: RuntimeValue<'gc>,
+    arg2: RuntimeValue<'gc>,
+    arg3: RuntimeValue<'gc>,
+    arg4: RuntimeValue<'gc>,
+    argn: RuntimeValue<'gc>,
+    exec: &mut Execution<'gc>,
 );
 
 pub(crate) fn codegen_jit_cont_entry_fn(module: &mut JITModule) -> JitContEntryFn {
@@ -159,7 +162,7 @@ pub(crate) fn codegen_jit_cont_entry_fn(module: &mut JITModule) -> JitContEntryF
     sig.params.push(AbiParam::new(types::I64)); // Return address
     sig.params
         .extend((0..NUM_ARG_SLOTS).map(|_| AbiParam::new(types::I64))); // Arg1..Arg4, Argn
-    sig.params.push(AbiParam::new(types::I64)); // ContBarrier
+    sig.params.push(AbiParam::new(types::I64)); // Execution
 
     let entry = module.declare_anonymous_function(&sig).unwrap();
 
@@ -192,15 +195,15 @@ pub(crate) fn codegen_jit_cont_entry_fn(module: &mut JITModule) -> JitContEntryF
     unsafe { mem::transmute::<*const u8, JitContEntryFn>(module.get_finalized_function(entry)) }
 }
 
-pub(crate) type JitUserEntryFn = extern "C" fn(
+pub(crate) type JitUserEntryFn = for<'gc> extern "C" fn(
     user_ptr: UserPtr,
-    env: Procedure,
-    arg1: RuntimeValue,
-    arg2: RuntimeValue,
-    arg3: RuntimeValue,
-    arg4: RuntimeValue,
-    argn: RuntimeValue,
-    barrier: &mut ContBarrier<'_>,
+    env: Procedure<'gc>,
+    arg1: RuntimeValue<'gc>,
+    arg2: RuntimeValue<'gc>,
+    arg3: RuntimeValue<'gc>,
+    arg4: RuntimeValue<'gc>,
+    argn: RuntimeValue<'gc>,
+    exec: &mut Execution<'gc>,
 );
 
 pub(crate) fn codegen_jit_user_entry_fn(module: &mut JITModule) -> JitUserEntryFn {
@@ -209,7 +212,7 @@ pub(crate) fn codegen_jit_user_entry_fn(module: &mut JITModule) -> JitUserEntryF
     sig.params.push(AbiParam::new(types::I64)); // Proc
     sig.params
         .extend((0..NUM_ARG_SLOTS).map(|_| AbiParam::new(types::I64))); // Arg1..Arg4, Argn
-    sig.params.push(AbiParam::new(types::I64)); // ContBarrier
+    sig.params.push(AbiParam::new(types::I64)); // Execution
 
     let entry = module.declare_anonymous_function(&sig).unwrap();
 
@@ -244,7 +247,7 @@ pub(crate) fn codegen_jit_user_entry_fn(module: &mut JITModule) -> JitUserEntryF
 
 struct Function {
     func_id: FuncId,
-    closed: Option<Procedure>,
+    closed: Option<RootedProcedure>,
 }
 
 impl Function {
@@ -254,6 +257,7 @@ impl Function {
 }
 
 fn bind_closed(
+    mutator: &mut Mutator,
     local: Local,
     funcs: &HashMap<Local, Function>,
     builder: &mut FunctionBuilder<'_>,
@@ -263,7 +267,7 @@ fn bind_closed(
         closed: Some(proc), ..
     }) = funcs.get(&local)
     {
-        let raw = SchemeValue::as_raw(&SchemeValue::from(proc.clone()));
+        let raw = mutator.enter(|scope| SchemeValue::as_raw(&SchemeValue::from(proc.read(scope))));
         let val = builder.ins().iconst(types::I64, raw as i64);
         live.bind(local, IrValue::Ref(val));
         true
@@ -275,6 +279,7 @@ fn bind_closed(
 impl Cps {
     pub(crate) fn compile(
         self,
+        mutator: &mut Mutator,
         runtime_funcs: &RuntimeFunctions,
         module: &mut JITModule,
     ) -> ReturnAddress {
@@ -282,7 +287,9 @@ impl Cps {
             eprintln!(
                 "- Compiling: -------------------------------------------------------------------"
             );
-            self.pretty_print(0);
+            // In one scope: without it, each value enters its own, and a requested stop
+            // delays each of them.
+            mutator.enter(|_| self.pretty_print(0));
             eprintln!();
             eprintln!(
                 "--------------------------------------------------------------------------------"
@@ -303,18 +310,19 @@ impl Cps {
             .into_iter()
             .map(|val| {
                 let binding = &lambda_bindings[&val];
-                let proc = Procedure::with_debug_info(
-                    [],
-                    FuncPtr::User(UserPtr(NonNull::dangling())),
-                    binding.span.as_ref().map(|span| {
-                        ProcDebugInfo::new(
-                            binding.val.name,
-                            binding.args.args.clone(),
-                            binding.args.is_variadic,
-                            span.clone(),
-                        )
-                    }),
-                );
+                let debug_info = binding.span.as_ref().map(|span| {
+                    ProcDebugInfo::new(
+                        binding.val.name,
+                        binding.args.args.clone(),
+                        binding.args.is_variadic,
+                        span.clone(),
+                    )
+                });
+                let proc = mutator.enter(|scope| {
+                    let func = FuncPtr::User(UserPtr(NonNull::dangling()));
+                    let proc = Procedure::with_debug_info(scope, [], func, debug_info);
+                    RootedProcedure::new(scope, proc)
+                });
                 let sig = sig(&binding.args);
                 let func_id = module
                     .declare_anonymous_function(&sig)
@@ -353,6 +361,7 @@ impl Cps {
             builder,
             LiveValues::new(),
             None,
+            mutator,
             runtime_funcs,
             &escaping,
             &liveness,
@@ -382,6 +391,7 @@ impl Cps {
 
         while let Some(next) = deferred_procs.pop() {
             next.codegen(
+                mutator,
                 runtime_funcs,
                 &cells,
                 &escaping,
@@ -397,14 +407,20 @@ impl Cps {
         module.finalize_definitions().unwrap();
 
         // Patch in the finalized closed functions
-        let mut constants_pool = Runtime::handle().0.constants_pool.lock();
         for Function { closed, func_id } in funcs.into_values() {
-            if let Some(mut proc) = closed {
+            if let Some(handle) = closed {
                 let func = NonNull::new(module.get_finalized_function(func_id) as *mut u8).unwrap();
-                unsafe {
-                    proc.0.ptr.as_mut().func = FuncPtr::User(UserPtr(func));
-                }
-                constants_pool.insert(RuntimeValue::from(proc));
+                mutator.enter(|scope| {
+                    let mut proc = handle.read(scope);
+                    unsafe {
+                        proc.0.ptr.as_mut().func = FuncPtr::User(UserPtr(func));
+                    }
+                    // The code has the address of the procedure, so the handle lives
+                    // until the pool has it.
+                    Runtime::handle()
+                        .0
+                        .pool_constant(scope, RuntimeValue::from(proc));
+                });
             }
         }
 
@@ -415,9 +431,12 @@ impl Cps {
 struct CompilationUnit<'m, 'a> {
     builder: FunctionBuilder<'m>,
     live: LiveValues,
+    /// See `frame_values_codegen`.
+    frame_values: Option<StackSlot>,
     proc_local: Option<Local>,
     local_cont_scopes: HashMap<Local, LiveValues>,
     local_cont_blocks: HashMap<Local, Block>,
+    mutator: &'a mut Mutator,
     runtime_funcs: &'a RuntimeFunctions,
     escaping: &'a Escaping,
     liveness: &'a Liveness,
@@ -433,6 +452,7 @@ impl<'m, 'a> CompilationUnit<'m, 'a> {
         builder: FunctionBuilder<'m>,
         live: LiveValues,
         proc_local: Option<Local>,
+        mutator: &'a mut Mutator,
         runtime_funcs: &'a RuntimeFunctions,
         escaping: &'a Escaping,
         liveness: &'a Liveness,
@@ -444,9 +464,11 @@ impl<'m, 'a> CompilationUnit<'m, 'a> {
         Self {
             builder,
             live,
+            frame_values: None,
             proc_local,
             local_cont_scopes: HashMap::default(),
             local_cont_blocks: HashMap::default(),
+            mutator,
             runtime_funcs,
             escaping,
             liveness,
@@ -459,7 +481,7 @@ impl<'m, 'a> CompilationUnit<'m, 'a> {
 }
 
 impl CompilationUnit<'_, '_> {
-    fn get_barrier(&mut self) -> Value {
+    fn get_exec(&mut self) -> Value {
         self.builder.ins().get_pinned_reg(types::I64)
     }
 
@@ -568,6 +590,19 @@ impl CompilationUnit<'_, '_> {
                     deferred_local_conts,
                 );
             }
+            Inst::PrimOp(PrimOp::Eq, args, cexpr) => {
+                let [lhs, rhs] = args.as_slice() else {
+                    unreachable!()
+                };
+                self.eq_primop_codegen(
+                    lhs,
+                    rhs,
+                    cps.dest,
+                    *cexpr,
+                    deferred_procs,
+                    deferred_local_conts,
+                );
+            }
             Inst::PrimOp(primop, vals, cexpr) => {
                 self.value_primop_codegen(
                     primop,
@@ -593,9 +628,9 @@ impl CompilationUnit<'_, '_> {
                 val
             }
             CpsValue::Const(val) => {
-                let mut constants_pool = Runtime::handle().0.constants_pool.lock();
-                constants_pool.insert(val.clone());
-                let raw = SchemeValue::as_raw(constants_pool.get(val));
+                let raw = self
+                    .mutator
+                    .enter(|scope| Runtime::handle().0.pool_constant(scope, val.read(scope)));
                 self.builder.ins().iconst(types::I64, raw as i64)
             }
             _ => panic!("cell must be explicitly read"),
@@ -620,48 +655,6 @@ impl CompilationUnit<'_, '_> {
             .bitcast(types::F64, MemFlagsData::new(), bits)
     }
 
-    /// branch on whether the value is on the heap before calling the runtime, bceause immediates
-    /// non heap values dont need reference-count interaction(s)
-    fn needs_rc_codegen(&mut self, val: Value) -> Value {
-        // bit 0 set = fixnum
-        let fix = self.builder.ins().band_imm_s(val, 1);
-        let not_fix = self.builder.ins().icmp_imm_s(IntCC::Equal, fix, 0);
-        // tag 2 = SmallValue (char/bool/symbol); note Procedure (6) and RecordTypeDescriptor (10)
-        // also have bit 1 set, so the tag must be compared whole
-        let tag = self.builder.ins().band_imm_s(val, TAG as i64);
-        let not_small = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::NotEqual, tag, Tag::SmallValue as i64);
-        // null and undefined are a null pointer with a tag, so the pointer part is zero
-        let upper = self.builder.ins().band_imm_s(val, !(TAG as i64));
-        let upper_nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, upper, 0);
-        let heap = self.builder.ins().band(not_fix, not_small);
-        self.builder.ins().band(heap, upper_nonzero)
-    }
-
-    fn drop_value_codegen(&mut self, val: Value) {
-        let needs_rc = self.needs_rc_codegen(val);
-        let slow_block = self.builder.create_block();
-        let merge_block = self.builder.create_block();
-
-        // immediates skip, heap values use dropv
-        self.builder
-            .ins()
-            .brif(needs_rc, slow_block, &[], merge_block, &[]);
-        self.builder.switch_to_block(slow_block);
-        self.builder.seal_block(slow_block);
-        let dropv = self
-            .module
-            .declare_func_in_func(self.runtime_funcs.dropv, self.builder.func);
-        self.builder.ins().call(dropv, &[val]);
-        self.builder.ins().jump(merge_block, &[]);
-
-        // both predecessors of merge are emitted above, so it can be sealed here
-        self.builder.switch_to_block(merge_block);
-        self.builder.seal_block(merge_block);
-    }
-
     fn matches_codegen(
         &mut self,
         pattern: &CpsValue,
@@ -676,7 +669,8 @@ impl CompilationUnit<'_, '_> {
         let matches = self
             .module
             .declare_func_in_func(self.runtime_funcs.matches, self.builder.func);
-        let call = self.builder.ins().call(matches, &[pattern, expr]);
+        let exec = self.get_exec();
+        let call = self.builder.ins().call(matches, &[pattern, expr, exec]);
         let match_result = self.builder.inst_results(call)[0];
         self.live.bind(binds, IrValue::Owned(match_result));
         self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
@@ -715,6 +709,7 @@ impl CompilationUnit<'_, '_> {
         let error_slot = self.alloc_array(1);
         let error_addr = self.builder.ins().stack_addr(types::I64, error_slot, 0);
 
+        let exec = self.get_exec();
         let expand_template = self
             .module
             .declare_func_in_func(self.runtime_funcs.expand_template, self.builder.func);
@@ -726,6 +721,7 @@ impl CompilationUnit<'_, '_> {
                 expansions_addr,
                 expansions_len,
                 error_addr,
+                exec,
             ],
         );
         let expanded = self.builder.inst_results(call)[0];
@@ -743,7 +739,6 @@ impl CompilationUnit<'_, '_> {
         self.builder.switch_to_block(failure_block);
         self.builder.seal_block(failure_block);
         let error_val = self.array_load(error_slot, 0);
-        self.drop_all_codegen();
         self.raise_codegen(error_val);
 
         self.builder.switch_to_block(success_block);
@@ -771,26 +766,79 @@ impl CompilationUnit<'_, '_> {
                 .builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, arg, NULL_VALUE as i64),
-            PrimOp::IsPair => {
-                let tag = self
-                    .builder
-                    .ins()
-                    .band_imm_s(arg, (TAG & !(Tag::IPair as usize)) as i64);
-                let is_pair_tag =
-                    self.builder
-                        .ins()
-                        .icmp_imm_s(IntCC::Equal, tag, Tag::Pair as i64);
-                let is_not_null =
-                    self.builder
-                        .ins()
-                        .icmp_imm_s(IntCC::NotEqual, arg, NULL_VALUE as i64);
-                self.builder.ins().band(is_pair_tag, is_not_null)
-            }
+            PrimOp::IsPair => emit_is_pair(&mut self.builder, arg),
             _ => unreachable!(),
         };
         let true_val = self.builder.ins().iconst(types::I64, TRUE_VALUE as i64);
         let false_val = self.builder.ins().iconst(types::I64, FALSE_VALUE as i64);
         let result = self.builder.ins().select(cond, true_val, false_val);
+        self.live.bind(dest, IrValue::Ref(result));
+        self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
+    }
+
+    fn is_eq_special_ir(&mut self, val: Value) -> Value {
+        let tag = self.builder.ins().band_imm_s(val, TAG as i64);
+        let low_bit = self.builder.ins().band_imm_s(tag, 1);
+        let is_even = self.builder.ins().icmp_imm_s(IntCC::Equal, low_bit, 0);
+        let is_high_tag = self.builder.ins().icmp_imm_s(
+            IntCC::UnsignedGreaterThanOrEqual,
+            tag,
+            Tag::Record as i64,
+        );
+
+        self.builder.ins().band(is_even, is_high_tag)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eq_primop_codegen(
+        &mut self,
+        lhs: &CpsValue,
+        rhs: &CpsValue,
+        dest: Local,
+        cexpr: Cps,
+        deferred_procs: &mut Vec<ProcedureBundle>,
+        deferred_local_conts: &mut Vec<ProcedureBundle>,
+    ) {
+        let lhs = self.value_codegen(lhs);
+        let rhs = self.value_codegen(rhs);
+        let lhs_spec = self.is_eq_special_ir(lhs);
+        let rhs_spec = self.is_eq_special_ir(rhs);
+        let any_spec = self.builder.ins().bor(lhs_spec, rhs_spec);
+
+        let fast_block = self.builder.create_block();
+        let slow_block = self.builder.create_block();
+        let merge_block = self.builder.create_block();
+        self.builder.set_cold_block(slow_block);
+        self.builder.append_block_param(merge_block, types::I64);
+
+        self.builder
+            .ins()
+            .brif(any_spec, slow_block, &[], fast_block, &[]);
+
+        self.builder.switch_to_block(fast_block);
+        self.builder.seal_block(fast_block);
+        let is_eq = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
+        let true_val = self.builder.ins().iconst(types::I64, TRUE_VALUE as i64);
+        let false_val = self.builder.ins().iconst(types::I64, FALSE_VALUE as i64);
+        let fast_val = self.builder.ins().select(is_eq, true_val, false_val);
+        self.builder
+            .ins()
+            .jump(merge_block, &[BlockArg::Value(fast_val)]);
+
+        self.builder.switch_to_block(slow_block);
+        self.builder.seal_block(slow_block);
+        let eq_slow = self
+            .module
+            .declare_func_in_func(self.runtime_funcs.eq_slow, self.builder.func);
+        let call = self.builder.ins().call(eq_slow, &[lhs, rhs]);
+        let slow_val = self.builder.inst_results(call)[0];
+        self.builder
+            .ins()
+            .jump(merge_block, &[BlockArg::Value(slow_val)]);
+
+        self.builder.switch_to_block(merge_block);
+        self.builder.seal_block(merge_block);
+        let result = self.builder.block_params(merge_block)[0];
         self.live.bind(dest, IrValue::Ref(result));
         self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
     }
@@ -840,6 +888,17 @@ impl CompilationUnit<'_, '_> {
                 deferred_procs,
                 deferred_local_conts,
             );
+        } else if let [arg] = arg_vals[..]
+            && matches!(primop, PrimOp::Car | PrimOp::Cdr)
+        {
+            self.fast_pair_access_codegen(
+                primop,
+                arg,
+                dest,
+                cexpr,
+                deferred_procs,
+                deferred_local_conts,
+            );
         } else {
             let result = self.slow_primop_codegen(primop, &arg_vals);
 
@@ -862,10 +921,9 @@ impl CompilationUnit<'_, '_> {
         deferred_procs: &mut Vec<ProcedureBundle>,
         deferred_local_conts: &mut Vec<ProcedureBundle>,
     ) {
-        let known = vals[0]
-            .to_const()
-            .and_then(|val| val.cast::<Procedure>())
-            .and_then(|proc| proc.to_known())
+        let known = self
+            .mutator
+            .enter(|scope| vals[0].to_const(scope)?.cast::<Procedure>()?.to_known())
             .expect("known function is not known");
         let op = self
             .builder
@@ -887,6 +945,7 @@ impl CompilationUnit<'_, '_> {
         self.array_store(error_slot, 0, undefined);
         let error_addr = self.builder.ins().stack_addr(types::I64, error_slot, 0);
         args.push(error_addr);
+        args.push(self.get_exec());
         let known_sig = {
             let mut sig = self.module.make_signature();
             for _ in 0..args.len() {
@@ -909,21 +968,53 @@ impl CompilationUnit<'_, '_> {
         let failure_block = self.builder.create_block();
         let success_block = self.builder.create_block();
 
+        self.builder.append_block_param(success_block, types::I64);
         self.builder
             .ins()
-            .brif(cond, failure_block, &[], success_block, &[]);
+            .brif(cond, failure_block, &[], success_block, &[result.into()]);
 
-        // Throw the error:
+        // Run the slow call, if the function asked for one:
+        self.builder.set_cold_block(failure_block);
         self.builder.switch_to_block(failure_block);
         self.builder.seal_block(failure_block);
 
+        let call_slow = self
+            .module
+            .declare_func_in_func(self.runtime_funcs.call_slow, self.builder.func);
+        let exec = self.get_exec();
+        let [values, num_values] = self.frame_values_codegen(&[]);
+        let call = self
+            .builder
+            .ins()
+            .call(call_slow, &[error_addr, exec, values, num_values]);
+        let slow_result = self.builder.inst_results(call)[0];
+        let cond = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, slow_result, UNDEFINED_VALUE as i64);
+        // Nothing owns the result of a function without one.
+        let slow_result = if known.returns_value() {
+            slow_result
+        } else {
+            self.builder.ins().iconst(types::I64, NULL_VALUE as i64)
+        };
+        let raise_block = self.builder.create_block();
+        self.builder.set_cold_block(raise_block);
+        self.builder
+            .ins()
+            .brif(cond, raise_block, &[], success_block, &[slow_result.into()]);
+
+        // Throw the error:
+        self.builder.switch_to_block(raise_block);
+        self.builder.seal_block(raise_block);
+
         let error_val = self.array_load(error_slot, 0);
-        self.drop_all_codegen();
         self.raise_codegen(error_val);
 
         // Otherwise continue with the correct value
         self.builder.switch_to_block(success_block);
         self.builder.seal_block(success_block);
+        let result = self.builder.block_params(success_block)[0];
 
         self.live.bind(
             dest,
@@ -982,6 +1073,7 @@ impl CompilationUnit<'_, '_> {
             args.push(error_addr);
             error_slot
         });
+        args.push(self.get_exec());
 
         // Call the function:
         let runtime_func = self
@@ -1010,7 +1102,6 @@ impl CompilationUnit<'_, '_> {
             self.builder.seal_block(failure_block);
 
             let error_val = self.array_load(error_slot, 0);
-            self.drop_all_codegen();
             self.raise_codegen(error_val);
 
             // Otherwise continue with the correct value
@@ -1019,6 +1110,63 @@ impl CompilationUnit<'_, '_> {
         }
 
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fast_pair_access_codegen(
+        &mut self,
+        primop: PrimOp,
+        arg: Value,
+        dest: Local,
+        cexpr: Cps,
+        deferred_procs: &mut Vec<ProcedureBundle>,
+        deferred_local_conts: &mut Vec<ProcedureBundle>,
+    ) {
+        let is_pair = emit_is_pair(&mut self.builder, arg);
+
+        let fast_block = self.builder.create_block();
+        let slow_block = self.builder.create_block();
+        let merge_block = self.builder.create_block();
+        self.builder.set_cold_block(slow_block);
+        self.builder.append_block_param(merge_block, types::I64);
+
+        self.builder
+            .ins()
+            .brif(is_pair, fast_block, &[], slow_block, &[]);
+
+        self.builder.switch_to_block(fast_block);
+        self.builder.seal_block(fast_block);
+        let ptr = self.builder.ins().band_imm_s(arg, !(TAG as i64));
+        let offset = if matches!(primop, PrimOp::Car) {
+            PAIR_CAR_OFFSET
+        } else {
+            PAIR_CDR_OFFSET
+        };
+        let slot_ptr = if offset == 0 {
+            ptr
+        } else {
+            self.builder.ins().iadd_imm_s(ptr, offset as i64)
+        };
+        let val = self
+            .builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), slot_ptr);
+        self.builder
+            .ins()
+            .jump(merge_block, &[BlockArg::Value(val)]);
+
+        self.builder.switch_to_block(slow_block);
+        self.builder.seal_block(slow_block);
+        let slow_val = self.slow_primop_codegen(primop, &[arg]);
+        self.builder
+            .ins()
+            .jump(merge_block, &[BlockArg::Value(slow_val)]);
+
+        self.builder.switch_to_block(merge_block);
+        self.builder.seal_block(merge_block);
+        let result = self.builder.block_params(merge_block)[0];
+        self.live.bind(dest, IrValue::Owned(result));
+        self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1114,7 +1262,8 @@ impl CompilationUnit<'_, '_> {
                 let i64_to_number = self
                     .module
                     .declare_func_in_func(self.runtime_funcs.i64_to_number, self.builder.func);
-                let call = self.builder.ins().call(i64_to_number, &[value]);
+                let exec = self.get_exec();
+                let call = self.builder.ins().call(i64_to_number, &[value, exec]);
                 let result = self.builder.inst_results(call)[0];
                 self.builder
                     .ins()
@@ -1145,7 +1294,8 @@ impl CompilationUnit<'_, '_> {
                 let i128_to_number = self
                     .module
                     .declare_func_in_func(self.runtime_funcs.i128_to_number, self.builder.func);
-                let call = self.builder.ins().call(i128_to_number, &[value, hi]);
+                let exec = self.get_exec();
+                let call = self.builder.ins().call(i128_to_number, &[value, hi, exec]);
                 let result = self.builder.inst_results(call)[0];
                 self.builder
                     .ins()
@@ -1261,7 +1411,8 @@ impl CompilationUnit<'_, '_> {
                 let f64_to_number = self
                     .module
                     .declare_func_in_func(self.runtime_funcs.f64_to_number, self.builder.func);
-                let call = self.builder.ins().call(f64_to_number, &[value]);
+                let exec = self.get_exec();
+                let call = self.builder.ins().call(f64_to_number, &[value, exec]);
                 let result = self.builder.inst_results(call)[0];
                 self.builder
                     .ins()
@@ -1308,7 +1459,8 @@ impl CompilationUnit<'_, '_> {
         let get_frame_func = self
             .module
             .declare_func_in_func(self.runtime_funcs.get_frame, self.builder.func);
-        let get_frame_call = self.builder.ins().call(get_frame_func, &[op, span]);
+        let exec = self.get_exec();
+        let get_frame_call = self.builder.ins().call(get_frame_func, &[op, span, exec]);
         let result = self.builder.inst_results(get_frame_call)[0];
         self.live.bind(dest, IrValue::Owned(result));
         self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
@@ -1318,22 +1470,22 @@ impl CompilationUnit<'_, '_> {
     fn set_continuation_mark_codegen(&mut self, tag: &CpsValue, val: &CpsValue) {
         let tag = self.value_codegen(tag);
         let val = self.value_codegen(val);
-        let barrier = self.get_barrier();
+        let exec = self.get_exec();
         let set_continuation_mark = self
             .module
             .declare_func_in_func(self.runtime_funcs.set_continuation_mark, self.builder.func);
         self.builder
             .ins()
-            .call(set_continuation_mark, &[tag, val, barrier]);
+            .call(set_continuation_mark, &[tag, val, exec]);
     }
 
     fn error_no_patterns_match_codegen(&mut self) {
-        self.drop_all_codegen();
         let error_no_patterns_match = self.module.declare_func_in_func(
             self.runtime_funcs.error_no_patterns_match,
             self.builder.func,
         );
-        let call = self.builder.ins().call(error_no_patterns_match, &[]);
+        let exec = self.get_exec();
+        let call = self.builder.ins().call(error_no_patterns_match, &[exec]);
         let error = self.builder.inst_results(call)[0];
         self.raise_codegen(error);
     }
@@ -1348,7 +1500,8 @@ impl CompilationUnit<'_, '_> {
         let alloc_cell = self
             .module
             .declare_func_in_func(self.runtime_funcs.alloc_cell, self.builder.func);
-        let call = self.builder.ins().call(alloc_cell, &[]);
+        let exec = self.get_exec();
+        let call = self.builder.ins().call(alloc_cell, &[exec]);
         let cell = self.builder.inst_results(call)[0];
         self.live.bind(var, IrValue::Cell(cell));
         self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
@@ -1374,22 +1527,20 @@ impl CompilationUnit<'_, '_> {
                 (cell, symbol)
             }
             CpsValue::Var(Var::Global(global)) => {
-                let mut globals_pool = Runtime::handle().0.globals_pool.lock();
-                globals_pool.insert(global.clone());
-                let cell = self.builder.ins().iconst(
-                    types::I64,
-                    SchemeValue::as_raw(&global.val.clone().into_value()) as i64,
-                );
+                let cell = self
+                    .mutator
+                    .enter(|scope| Runtime::handle().0.pool_global(scope, global));
+                let cell = self.builder.ins().iconst(types::I64, cell as i64);
                 (cell, global.name.0)
             }
             _ => unreachable!(),
         };
 
-        let read_cell = self
-            .module
-            .declare_func_in_func(self.runtime_funcs.read_cell, self.builder.func);
-        let call = self.builder.ins().call(read_cell, &[cell]);
-        let cell_value = self.builder.inst_results(call)[0];
+        let cell_ptr = self.builder.ins().band_imm_s(cell, !(TAG as i64));
+        let cell_value =
+            self.builder
+                .ins()
+                .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr);
 
         // Check if the cell is undefined:
         let cond = self
@@ -1399,6 +1550,7 @@ impl CompilationUnit<'_, '_> {
 
         let undefined_block = self.builder.create_block();
         let defined_block = self.builder.create_block();
+        self.builder.set_cold_block(undefined_block);
 
         self.builder
             .ins()
@@ -1408,12 +1560,15 @@ impl CompilationUnit<'_, '_> {
         self.builder.switch_to_block(undefined_block);
         self.builder.seal_block(undefined_block);
 
-        self.drop_all_codegen();
         let symbol = self.builder.ins().iconst(types::I32, symbol as i64);
         let error_unbound_variable = self
             .module
             .declare_func_in_func(self.runtime_funcs.error_unbound_variable, self.builder.func);
-        let call = self.builder.ins().call(error_unbound_variable, &[symbol]);
+        let exec = self.get_exec();
+        let call = self
+            .builder
+            .ins()
+            .call(error_unbound_variable, &[symbol, exec]);
         let unbound_variable_error = self.builder.inst_results(call)[0];
         self.raise_codegen(unbound_variable_error);
 
@@ -1424,40 +1579,12 @@ impl CompilationUnit<'_, '_> {
         self.cps_codegen(cexpr, deferred_procs, deferred_local_conts);
     }
 
-    fn drop_all_codegen(&mut self) {
-        for (_, val) in self.live.owned() {
-            self.drop_value_codegen(val);
-        }
-    }
-
     fn drop_dead_codegen(&mut self, live: &HashSet<Local>) {
-        for (var, val) in self.live.owned() {
+        for (var, _) in self.live.owned() {
             if !live.contains(&var) && Some(var) != self.proc_local {
-                self.drop_value_codegen(val);
                 self.live.kill(var);
             }
         }
-    }
-
-    fn clone_value_codegen(&mut self, val: Value) -> Value {
-        let needs_rc = self.needs_rc_codegen(val);
-        let slow_block = self.builder.create_block();
-        let merge_block = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(needs_rc, slow_block, &[], merge_block, &[]);
-        self.builder.switch_to_block(slow_block);
-        self.builder.seal_block(slow_block);
-        let clonev = self
-            .module
-            .declare_func_in_func(self.runtime_funcs.clonev, self.builder.func);
-        // cloning only bumps the refcount, the word itself is unchanged, so the
-        // call result is ignored and `val` is returned on both paths
-        self.builder.ins().call(clonev, &[val]);
-        self.builder.ins().jump(merge_block, &[]);
-        self.builder.switch_to_block(merge_block);
-        self.builder.seal_block(merge_block);
-        val
     }
 
     fn take_args(
@@ -1483,10 +1610,8 @@ impl CompilationUnit<'_, '_> {
             .map(|((arg, val), moved)| {
                 if moved {
                     self.live.kill(arg.to_local().unwrap());
-                    *val
-                } else {
-                    self.clone_value_codegen(*val)
                 }
+                *val
             })
             .collect()
     }
@@ -1538,7 +1663,11 @@ impl CompilationUnit<'_, '_> {
             let list = self
                 .module
                 .declare_func_in_func(self.runtime_funcs.list, self.builder.func);
-            let call = self.builder.ins().call(list, &[extras_addr, extras_len]);
+            let exec = self.get_exec();
+            let call = self
+                .builder
+                .ins()
+                .call(list, &[extras_addr, extras_len, exec]);
             slots[NUM_ARG_SLOTS - 1] = self.builder.inst_results(call)[0];
         }
 
@@ -1556,7 +1685,6 @@ impl CompilationUnit<'_, '_> {
         {
             // Operator is a regular continuation
             let mut args = self.arg_slots_codegen(args, &HashSet::default()).to_vec();
-            self.drop_all_codegen();
 
             // Check if this is a JIT continuation, and if it is, tail call it.
             let ret_to_tramp_block = self.builder.create_block();
@@ -1565,14 +1693,14 @@ impl CompilationUnit<'_, '_> {
             let fast_block = self.builder.create_block();
             let slow_block = self.builder.create_block();
 
-            let barrier = self.get_barrier();
+            let exec = self.get_exec();
 
             // Check call stack is non-empty and the top is a return address:
             let stack_len = self.builder.ins().load(
                 types::I64,
                 MemFlagsData::new(),
-                barrier,
-                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+                exec,
+                (Execution::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
             );
 
             let is_non_empty = self.builder.ins().icmp_imm_s(IntCC::NotEqual, stack_len, 0);
@@ -1586,8 +1714,8 @@ impl CompilationUnit<'_, '_> {
             let stack_segment = self.builder.ins().load(
                 types::I64,
                 MemFlagsData::new(),
-                barrier,
-                (ContBarrier::CALL_STACK_OFFSET + StackRecord::SEGMENT_OFFSET) as i32,
+                exec,
+                (Execution::CALL_STACK_OFFSET + StackRecord::SEGMENT_OFFSET) as i32,
             );
 
             // Find the top of the stack:
@@ -1613,8 +1741,8 @@ impl CompilationUnit<'_, '_> {
             self.builder.ins().store(
                 MemFlagsData::new(),
                 new_len,
-                barrier,
-                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+                exec,
+                (Execution::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
             );
 
             let ret_addr = self.builder.ins().band_imm_u(stack_top, !(TAG as i64));
@@ -1630,7 +1758,7 @@ impl CompilationUnit<'_, '_> {
             let pop_return_address = self
                 .module
                 .declare_func_in_func(self.runtime_funcs.pop_return_address, self.builder.func);
-            let call = self.builder.ins().call(pop_return_address, &[barrier]);
+            let call = self.builder.ins().call(pop_return_address, &[exec]);
             let jit_cont = self.builder.inst_results(call)[0];
 
             // If jit_cont is null, we need to return to the trampoline
@@ -1648,7 +1776,7 @@ impl CompilationUnit<'_, '_> {
             self.builder.switch_to_block(ret_to_tramp_block);
             self.builder.seal_block(ret_to_tramp_block);
 
-            args.push(barrier);
+            args.push(exec);
             let call_cont = self
                 .module
                 .declare_func_in_func(self.runtime_funcs.call_continuation, self.builder.func);
@@ -1656,7 +1784,7 @@ impl CompilationUnit<'_, '_> {
             self.builder.ins().return_(&[]);
         } else {
             // Operator is a function
-            let barrier = self.get_barrier();
+            let exec = self.get_exec();
             let op = self.value_codegen(operator);
 
             let args = if let Some(first) = args.first()
@@ -1677,16 +1805,10 @@ impl CompilationUnit<'_, '_> {
                     .get(&local)
                     .map(|known| (known.is_closed(), known.func_id))
             {
-                let op = if is_closed {
-                    op
-                } else if matches!(self.live.fetch(&local), IrValue::Owned(_)) {
+                if !is_closed && matches!(self.live.fetch(&local), IrValue::Owned(_)) {
                     self.live.kill(local);
-                    op
-                } else {
-                    self.clone_value_codegen(op)
-                };
+                }
                 let op_owned = self.builder.ins().band_imm_s(op, !(TAG as i64));
-                self.drop_all_codegen();
                 let func_ref = self.module.declare_func_in_func(func_id, self.builder.func);
                 self.builder
                     .ins()
@@ -1714,22 +1836,17 @@ impl CompilationUnit<'_, '_> {
                 .declare_func_in_func(self.runtime_funcs.apply, self.builder.func);
             self.builder
                 .ins()
-                .call(apply, &[op, arg1, arg2, arg3, arg4, argn, barrier]);
-            self.drop_all_codegen();
+                .call(apply, &[op, arg1, arg2, arg3, arg4, argn, exec]);
             self.builder.ins().return_(&[]);
 
             self.builder.switch_to_block(tail_call_block);
             self.builder.seal_block(tail_call_block);
-            let op_owned = if let Some(local) = operator.to_local()
+            if let Some(local) = operator.to_local()
                 && matches!(self.live.fetch(&local), IrValue::Owned(_))
             {
                 self.live.kill(local);
-                op
-            } else {
-                self.clone_value_codegen(op)
-            };
-            let op_owned = self.builder.ins().band_imm_s(op_owned, !(TAG as i64));
-            self.drop_all_codegen();
+            }
+            let op_owned = self.builder.ins().band_imm_s(op, !(TAG as i64));
             let sig = self.builder.import_signature(user_sig());
             self.builder.ins().return_call_indirect(
                 sig,
@@ -1748,25 +1865,94 @@ impl CompilationUnit<'_, '_> {
             .collect::<Vec<_>>();
 
         // Transfer or clone the arguments.
-        let block_args = self
-            .take_args(args, &vals, live_after)
-            .into_iter()
-            .map(BlockArg::Value)
-            .collect::<Vec<_>>();
+        let block_args = self.take_args(args, &vals, live_after);
 
         // Drop the values that do not survive the jump.
         self.drop_dead_codegen(live_after);
+        // A jump to a continuation that already has its code can close a loop.
+        if !self.local_cont_scopes.contains_key(&local) {
+            self.poll_codegen(&block_args);
+        }
+        let block_args = block_args
+            .into_iter()
+            .map(BlockArg::Value)
+            .collect::<Vec<_>>();
         self.builder.ins().jump(to, &block_args);
+    }
+
+    /// Stores the values that the frame uses after a call in which a pause can
+    /// occur: those in `self.live` and `moved`, which `take_args` took from it. Gives
+    /// their address and number. A borrowed value is a constant, or an owned one
+    /// keeps it.
+    // TODO: Tracking roots by spilling live frame values instead of using a
+    // Cranelift stack map disallows a moving/evacuating collector (values in
+    // registers or SSA slots are not reloaded after a pause). Revisit this
+    // before enabling evacuation.
+    fn frame_values_codegen(&mut self, moved: &[Value]) -> [Value; 2] {
+        let values: Vec<_> = self
+            .live
+            .owned()
+            .map(|(_, val)| val)
+            .chain(moved.iter().copied())
+            .collect();
+        let addr = if values.is_empty() {
+            self.builder.ins().iconst(types::I64, 0)
+        } else {
+            // One slot for the function, as large as its longest list: only one call
+            // waits at a time.
+            let slot = self.frame_values.unwrap_or_else(|| self.alloc_array(0));
+            self.frame_values = Some(slot);
+            let size = &mut self.builder.func.sized_stack_slots[slot].size;
+            *size = (*size).max(values.len() as u32 * 8);
+            for (i, val) in values.iter().enumerate() {
+                self.array_store(slot, i, *val);
+            }
+            self.builder.ins().stack_addr(types::I64, slot, 0)
+        };
+        let len = self.builder.ins().iconst(types::I32, values.len() as i64);
+        [addr, len]
+    }
+
+    /// A safepoint: calls `park` while a stop is pending. `moved` are the values that the
+    /// frame has and `self.live` does not.
+    fn poll_codegen(&mut self, moved: &[Value]) {
+        let park_block = self.builder.create_block();
+        let continue_block = self.builder.create_block();
+        self.builder.set_cold_block(park_block);
+
+        let flag = self
+            .builder
+            .ins()
+            .iconst(types::I64, safepoint_flag() as i64);
+        let stop = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlagsData::new(), flag, 0);
+        self.builder
+            .ins()
+            .brif(stop, park_block, &[], continue_block, &[]);
+
+        self.builder.switch_to_block(park_block);
+        self.builder.seal_block(park_block);
+        let exec = self.get_exec();
+        let park = self
+            .module
+            .declare_func_in_func(self.runtime_funcs.park, self.builder.func);
+        let [values, num_values] = self.frame_values_codegen(moved);
+        self.builder.ins().call(park, &[exec, values, num_values]);
+        self.builder.ins().jump(continue_block, &[]);
+
+        self.builder.switch_to_block(continue_block);
+        self.builder.seal_block(continue_block);
     }
 
     fn halt_codegen(&mut self, args: &CpsValue) {
         let val = self.value_codegen(args);
-        let barrier = self.get_barrier();
+        let exec = self.get_exec();
         let halt = self
             .module
             .declare_func_in_func(self.runtime_funcs.halt, self.builder.func);
-        self.builder.ins().call(halt, &[val, barrier]);
-        self.drop_all_codegen();
+        self.builder.ins().call(halt, &[val, exec]);
         self.builder.ins().return_(&[]);
     }
 
@@ -1808,11 +1994,11 @@ impl CompilationUnit<'_, '_> {
     }
 
     fn raise_codegen(&mut self, val: Value) {
-        let barrier = self.get_barrier();
+        let exec = self.get_exec();
         let raise = self
             .module
             .declare_func_in_func(self.runtime_funcs.raise_rt, self.builder.func);
-        self.builder.ins().call(raise, &[val, barrier]);
+        self.builder.ins().call(raise, &[val, exec]);
         self.builder.ins().return_(&[]);
     }
 
@@ -1827,12 +2013,10 @@ impl CompilationUnit<'_, '_> {
         let from = self.value_codegen(from);
         let to = match to {
             CpsValue::Var(Var::Global(global)) => {
-                let mut globals_pool = Runtime::handle().0.globals_pool.lock();
-                globals_pool.insert(global.clone());
-                self.builder.ins().iconst(
-                    types::I64,
-                    SchemeValue::as_raw(&global.val.clone().into_value()) as i64,
-                )
+                let cell = self
+                    .mutator
+                    .enter(|scope| Runtime::handle().0.pool_global(scope, global));
+                self.builder.ins().iconst(types::I64, cell as i64)
             }
             CpsValue::Var(Var::Local(local)) => match self.live.fetch(local) {
                 IrValue::Cell(to) | IrValue::CellRef(to) => *to,
@@ -1843,7 +2027,8 @@ impl CompilationUnit<'_, '_> {
         let store = self
             .module
             .declare_func_in_func(self.runtime_funcs.store, self.builder.func);
-        self.builder.ins().call(store, &[from, to]);
+        let exec = self.get_exec();
+        self.builder.ins().call(store, &[from, to, exec]);
         self.cps_codegen(cexpr, deferred_procs, deferred_local_conts)
     }
 
@@ -1851,7 +2036,7 @@ impl CompilationUnit<'_, '_> {
         self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             len as u32 * 8,
-            0,
+            align_of::<SchemeValue>().trailing_zeros() as u8,
         ))
     }
 
@@ -1891,7 +2076,13 @@ impl CompilationUnit<'_, '_> {
                 self.funcs,
                 self.module,
             );
-            if bind_closed(binding.val, self.funcs, &mut self.builder, &mut self.live) {
+            if bind_closed(
+                self.mutator,
+                binding.val,
+                self.funcs,
+                &mut self.builder,
+                &mut self.live,
+            ) {
                 deferred_procs.push(bundle);
             } else if is_func {
                 proc_bundles.push(bundle);
@@ -1918,11 +2109,6 @@ impl CompilationUnit<'_, '_> {
         // environment of the functions.
         for bundle in &proc_bundles {
             self.patch_env_codegen(bundle, &fix_vals);
-        }
-
-        // Now that we no longer need mutable access, unroot the functions.
-        for bundle in &proc_bundles {
-            self.unroot_proc_codegen(bundle);
         }
 
         // Alloc escaping continuations after the procedures because the
@@ -1955,7 +2141,7 @@ impl CompilationUnit<'_, '_> {
 
         // Restore the live values to their state at the continuation's
         // definition:
-        self.live = self.local_cont_scopes[&bundle.val].clone();
+        self.live = self.local_cont_scopes.remove(&bundle.val).unwrap();
         let liveness = self.liveness;
         let live_in = liveness.live_in(bundle.body.dest);
         for (var, _) in self.live.owned() {
@@ -2025,6 +2211,7 @@ impl CompilationUnit<'_, '_> {
             } else {
                 self.builder.ins().iconst(types::I64, 0)
             });
+            args.push(self.get_exec());
             let make_user = self
                 .module
                 .declare_func_in_func(self.runtime_funcs.make_user, self.builder.func);
@@ -2043,21 +2230,21 @@ impl CompilationUnit<'_, '_> {
             let slow_block = self.builder.create_block();
             let merge_block = self.builder.create_block();
 
-            let barrier = self.builder.ins().get_pinned_reg(types::I64);
+            let exec = self.builder.ins().get_pinned_reg(types::I64);
 
             // Load the length from the stack and check if it fits the number of
             // desired env variables:
             let stack_len = self.builder.ins().load(
                 types::I64,
                 MemFlagsData::new(),
-                barrier,
-                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+                exec,
+                (Execution::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
             );
             let stack_cap = self.builder.ins().load(
                 types::I64,
                 MemFlagsData::new(),
-                barrier,
-                (ContBarrier::CALL_STACK_OFFSET + StackRecord::CAP_OFFSET) as i32,
+                exec,
+                (Execution::CALL_STACK_OFFSET + StackRecord::CAP_OFFSET) as i32,
             );
             let new_stack_len = self
                 .builder
@@ -2079,8 +2266,8 @@ impl CompilationUnit<'_, '_> {
             let stack_segment = self.builder.ins().load(
                 types::I64,
                 MemFlagsData::new(),
-                barrier,
-                (ContBarrier::CALL_STACK_OFFSET + StackRecord::SEGMENT_OFFSET) as i32,
+                exec,
+                (Execution::CALL_STACK_OFFSET + StackRecord::SEGMENT_OFFSET) as i32,
             );
 
             // Find the top of the stack:
@@ -2096,7 +2283,6 @@ impl CompilationUnit<'_, '_> {
                     | IrValue::Owned(val) => val,
                     IrValue::Dead => unreachable!("{env_var:?} is dead"),
                 };
-                self.clone_value_codegen(val);
                 self.builder.ins().store(
                     MemFlagsData::new(),
                     val,
@@ -2116,8 +2302,8 @@ impl CompilationUnit<'_, '_> {
             self.builder.ins().store(
                 MemFlagsData::new(),
                 new_stack_len,
-                barrier,
-                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+                exec,
+                (Execution::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
             );
 
             self.builder.ins().jump(merge_block, &[]);
@@ -2138,9 +2324,9 @@ impl CompilationUnit<'_, '_> {
                     | IrValue::Owned(val) => val,
                     IrValue::Dead => unreachable!("{env_var:?} is dead"),
                 };
-                self.builder.ins().call(push_env, &[barrier, val]);
+                self.builder.ins().call(push_env, &[exec, val]);
             }
-            self.builder.ins().call(push_env, &[barrier, func_ptr]);
+            self.builder.ins().call(push_env, &[exec, func_ptr]);
             self.builder.ins().jump(merge_block, &[]);
 
             self.builder.switch_to_block(merge_block);
@@ -2175,22 +2361,6 @@ impl CompilationUnit<'_, '_> {
                 .ins()
                 .call(patch_fn, &[*proc, slot_idx, target]);
         }
-    }
-
-    fn unroot_proc_codegen(&mut self, bundle: &ProcedureBundle) {
-        if bundle.args.continuation.is_none() {
-            return;
-        }
-
-        let (IrValue::Ref(proc) | IrValue::Owned(proc)) = self.live.fetch(&bundle.val) else {
-            unreachable!();
-        };
-
-        let unroot_proc = self
-            .module
-            .declare_func_in_func(self.runtime_funcs.unroot_proc, self.builder.func);
-
-        self.builder.ins().call(unroot_proc, &[*proc]);
     }
 }
 
@@ -2277,6 +2447,7 @@ impl ProcedureBundle {
     #[allow(clippy::too_many_arguments)]
     fn codegen(
         self,
+        mutator: &mut Mutator,
         runtime_funcs: &RuntimeFunctions,
         cells: &HashSet<Local>,
         escaping: &Escaping,
@@ -2308,7 +2479,7 @@ impl ProcedureBundle {
 
         // Bind closed functions:
         for free_var in free_vars.free_in(self.body.dest) {
-            bind_closed(*free_var, funcs, &mut builder, &mut live);
+            bind_closed(mutator, *free_var, funcs, &mut builder, &mut live);
         }
 
         // Load environment:
@@ -2357,15 +2528,15 @@ impl ProcedureBundle {
                 builder.append_block_param(merge_block, types::I64);
             }
 
-            let barrier = builder.ins().get_pinned_reg(types::I64);
+            let exec = builder.ins().get_pinned_reg(types::I64);
 
             // Load the length from the stack and check if it fits the number of
             // desired env variables:
             let stack_len = builder.ins().load(
                 types::I64,
                 MemFlagsData::new(),
-                barrier,
-                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+                exec,
+                (Execution::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
             );
             let fits_len = builder.ins().icmp_imm_u(
                 IntCC::UnsignedGreaterThanOrEqual,
@@ -2383,8 +2554,8 @@ impl ProcedureBundle {
             let stack_segment = builder.ins().load(
                 types::I64,
                 MemFlagsData::new(),
-                barrier,
-                (ContBarrier::CALL_STACK_OFFSET + StackRecord::SEGMENT_OFFSET) as i32,
+                exec,
+                (Execution::CALL_STACK_OFFSET + StackRecord::SEGMENT_OFFSET) as i32,
             );
 
             // Find the top of the stack:
@@ -2409,8 +2580,8 @@ impl ProcedureBundle {
             builder.ins().store(
                 MemFlagsData::new(),
                 new_stack_len,
-                barrier,
-                (ContBarrier::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
+                exec,
+                (Execution::CALL_STACK_OFFSET + StackRecord::LEN_OFFSET) as i32,
             );
 
             builder.ins().jump(merge_block, &env);
@@ -2423,7 +2594,7 @@ impl ProcedureBundle {
             let pop_env = module.declare_func_in_func(runtime_funcs.pop_env, builder.func);
             let env = (0..self.env.len())
                 .map(|_| {
-                    let call = builder.ins().call(pop_env, &[barrier]);
+                    let call = builder.ins().call(pop_env, &[exec]);
                     BlockArg::Value(builder.inst_results(call)[0])
                 })
                 .collect::<Vec<_>>();
@@ -2501,14 +2672,10 @@ impl ProcedureBundle {
                 builder.switch_to_block(err_block);
                 builder.seal_block(err_block);
                 builder.set_cold_block(err_block);
-                let dropv = module.declare_func_in_func(runtime_funcs.dropv, builder.func);
-                for (_, val) in live.owned() {
-                    builder.ins().call(dropv, &[val]);
-                }
                 let num_required_v = builder.ins().iconst(types::I32, num_required as i64);
                 let raise_wrong_num_args =
                     module.declare_func_in_func(runtime_funcs.raise_wrong_num_args, builder.func);
-                let barrier = builder.ins().get_pinned_reg(types::I64);
+                let exec = builder.ins().get_pinned_reg(types::I64);
                 builder.ins().call(
                     raise_wrong_num_args,
                     &[
@@ -2518,7 +2685,7 @@ impl ProcedureBundle {
                         arg_slots[3],
                         arg_slots[4],
                         num_required_v,
-                        barrier,
+                        exec,
                     ],
                 );
                 builder.ins().return_(&[]);
@@ -2533,8 +2700,8 @@ impl ProcedureBundle {
             if variadic {
                 // Collect the rest args into a list:
                 let cons = module.declare_func_in_func(runtime_funcs.cons, builder.func);
-                let dropv = module.declare_func_in_func(runtime_funcs.dropv, builder.func);
 
+                let exec = builder.ins().get_pinned_reg(types::I64);
                 let mut rest = arg_slots[crate::proc::MAX_DIRECT_ARGS];
                 for i in (num_required..crate::proc::MAX_DIRECT_ARGS).rev() {
                     let slot = arg_slots[i];
@@ -2555,10 +2722,8 @@ impl ProcedureBundle {
 
                     builder.switch_to_block(cons_block);
                     builder.seal_block(cons_block);
-                    let call = builder.ins().call(cons, &[slot, rest]);
+                    let call = builder.ins().call(cons, &[slot, rest, exec]);
                     let consed = builder.inst_results(call)[0];
-                    builder.ins().call(dropv, &[slot]);
-                    builder.ins().call(dropv, &[rest]);
                     builder.ins().jump(cont_block, &[BlockArg::Value(consed)]);
 
                     builder.switch_to_block(cont_block);
@@ -2570,19 +2735,6 @@ impl ProcedureBundle {
             }
         } else {
             // Slow path: some required arguments live in the argn list.
-            // TODO: car/cdr functions that do not error.
-            let car = module.declare_func_in_func(runtime_funcs.car, builder.func);
-            let cdr = module.declare_func_in_func(runtime_funcs.cdr, builder.func);
-            let clonev = module.declare_func_in_func(runtime_funcs.clonev, builder.func);
-            let dropv = module.declare_func_in_func(runtime_funcs.dropv, builder.func);
-
-            let scratch_slot = builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                8,
-                0,
-            ));
-            let scratch_addr = builder.ins().stack_addr(types::I64, scratch_slot, 0);
-
             let raise_block = builder.create_block();
 
             // Check every direct slot for undefined:
@@ -2600,33 +2752,27 @@ impl ProcedureBundle {
             // Extract the required arguments from the argn list
             let argn = arg_slots[crate::proc::MAX_DIRECT_ARGS];
             let mut extracted = Vec::new();
-            let clone_call = builder.ins().call(clonev, &[argn]);
-            let mut cur = builder.inst_results(clone_call)[0];
+            let mut cur = argn;
             for _ in crate::proc::MAX_DIRECT_ARGS..num_required {
-                let is_null = builder
-                    .ins()
-                    .icmp_imm_s(IntCC::Equal, cur, NULL_VALUE as i64);
-                let err_block = builder.create_block();
+                let is_pair = emit_is_pair(&mut builder, cur);
                 let cont_block = builder.create_block();
-                builder.ins().brif(is_null, err_block, &[], cont_block, &[]);
-
-                // Too few arguments: drop the values extracted so far.
-                builder.switch_to_block(err_block);
-                builder.seal_block(err_block);
-                builder.set_cold_block(err_block);
-                for val in &extracted {
-                    builder.ins().call(dropv, &[*val]);
-                }
-                builder.ins().jump(raise_block, &[]);
+                builder
+                    .ins()
+                    .brif(is_pair, cont_block, &[], raise_block, &[]);
 
                 builder.switch_to_block(cont_block);
                 builder.seal_block(cont_block);
-                let call = builder.ins().call(car, &[cur, scratch_addr]);
-                extracted.push(builder.inst_results(call)[0]);
-                let call = builder.ins().call(cdr, &[cur, scratch_addr]);
-                let next = builder.inst_results(call)[0];
-                builder.ins().call(dropv, &[cur]);
-                cur = next;
+                let ptr = builder.ins().band_imm_s(cur, !(TAG as i64));
+                let cdr_ptr = builder.ins().iadd_imm_s(ptr, PAIR_CDR_OFFSET as i64);
+                let car_val = builder
+                    .ins()
+                    .atomic_load(types::I64, MemFlagsData::trusted(), ptr);
+                let cdr_val =
+                    builder
+                        .ins()
+                        .atomic_load(types::I64, MemFlagsData::trusted(), cdr_ptr);
+                extracted.push(car_val);
+                cur = cdr_val;
             }
 
             let rest = if variadic {
@@ -2637,20 +2783,10 @@ impl ProcedureBundle {
                 let is_null = builder
                     .ins()
                     .icmp_imm_s(IntCC::Equal, cur, NULL_VALUE as i64);
-                let err_block = builder.create_block();
                 let done_block = builder.create_block();
-                builder.ins().brif(is_null, done_block, &[], err_block, &[]);
-
-                // Too many arguments: drop the rest of the list and the
-                // extracted values, and raise.
-                builder.switch_to_block(err_block);
-                builder.seal_block(err_block);
-                builder.set_cold_block(err_block);
-                builder.ins().call(dropv, &[cur]);
-                for val in &extracted {
-                    builder.ins().call(dropv, &[*val]);
-                }
-                builder.ins().jump(raise_block, &[]);
+                builder
+                    .ins()
+                    .brif(is_null, done_block, &[], raise_block, &[]);
 
                 builder.switch_to_block(done_block);
                 builder.seal_block(done_block);
@@ -2663,13 +2799,10 @@ impl ProcedureBundle {
             builder.switch_to_block(raise_block);
             builder.seal_block(raise_block);
             builder.set_cold_block(raise_block);
-            for (_, val) in live.owned() {
-                builder.ins().call(dropv, &[val]);
-            }
             let num_required_v = builder.ins().iconst(types::I32, num_required as i64);
             let raise_wrong_num_args =
                 module.declare_func_in_func(runtime_funcs.raise_wrong_num_args, builder.func);
-            let barrier = builder.ins().get_pinned_reg(types::I64);
+            let exec = builder.ins().get_pinned_reg(types::I64);
             builder.ins().call(
                 raise_wrong_num_args,
                 &[
@@ -2679,16 +2812,13 @@ impl ProcedureBundle {
                     arg_slots[3],
                     arg_slots[4],
                     num_required_v,
-                    barrier,
+                    exec,
                 ],
             );
             builder.ins().return_(&[]);
 
             builder.switch_to_block(body_block);
             builder.seal_block(body_block);
-
-            // Everything extracted is a clone; release the original list.
-            builder.ins().call(dropv, &[argn]);
 
             for (i, arg) in self.args.args.iter().enumerate() {
                 let var = if i < crate::proc::MAX_DIRECT_ARGS {
@@ -2708,6 +2838,7 @@ impl ProcedureBundle {
             builder,
             live,
             proc_local,
+            mutator,
             runtime_funcs,
             escaping,
             liveness,
@@ -2716,6 +2847,12 @@ impl ProcedureBundle {
             continuations,
             module,
         );
+
+        // The return addresses are finite, so each loop of calls enters a user
+        // procedure.
+        if is_user {
+            cu.poll_codegen(&[]);
+        }
 
         let mut deferred_local_conts = Vec::new();
         cu.cps_codegen(self.body, deferred_procs, &mut deferred_local_conts);
@@ -2734,4 +2871,18 @@ impl ProcedureBundle {
         module.define_function(self.func_id, &mut ctx).unwrap();
         module.clear_context(&mut ctx);
     }
+}
+
+fn emit_is_pair(builder: &mut FunctionBuilder, val: Value) -> Value {
+    let tag = builder
+        .ins()
+        .band_imm_s(val, (TAG & !(Tag::IPair as usize)) as i64);
+    let is_pair_tag = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, tag, Tag::Pair as i64);
+    let is_not_null = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, val, NULL_VALUE as i64);
+
+    builder.ins().band(is_pair_tag, is_not_null)
 }

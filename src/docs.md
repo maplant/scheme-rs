@@ -35,22 +35,33 @@ string and returns the evaluated scheme values. Before you can call `eval`,
 you need to create a [`TopLevelEnvironment`](env::TopLevelEnvironment) which defines the
 set of imports provided to the scheme code.
 
+Each function that runs Scheme code takes the [`Mutator`](gc::Mutator) of the
+thread, which [`Runtime::mutator`](runtime::Runtime::mutator) makes:
+
 ```rust
 # use scheme_rs::{runtime::Runtime, env::TopLevelEnvironment};
 let env = TopLevelEnvironment::new_repl();
-env.import(env.parse_import_set("(library (rnrs))").unwrap());
+let mut m = Runtime::handle().mutator();
+env.import(&mut m, "(rnrs)").unwrap();
 ```
 
 Now that you have an environment, you can call `eval` on it. The first
-argument to eval determines whether or not the code is allowed to import
+argument after the mutator determines whether or not the code is allowed to import
 external packages. If you are running untrusted user code, be sure to pass
 false and think careful of the functions you provide.
 
+The results are [`RootedValue`](gc::RootedValue)s, which keep a value alive. To
+use the value itself, open a scope with [`Mutator::enter`](gc::Mutator::enter) and
+read the handle. A handle also converts to one that knows the type of its value, here
+a [`RootedProcedure`](proc::RootedProcedure):
+
 ```rust
-# use scheme_rs::{env::TopLevelEnvironment, proc::Procedure};
+# use scheme_rs::{env::TopLevelEnvironment, proc::RootedProcedure, runtime::Runtime};
 # let env = TopLevelEnvironment::new_repl();
-# env.import(env.parse_import_set("(library (rnrs))").unwrap());
+# let mut m = Runtime::handle().mutator();
+# env.import(&mut m, "(rnrs)").unwrap();
 let vals = env.eval(
+    &mut m,
     false,
     "
     (define (fact n)
@@ -61,25 +72,25 @@ let vals = env.eval(
     "
 )
 .unwrap();
-let factorial = vals[0].cast::<Procedure>().unwrap();
+let factorial: RootedProcedure = vals[0].clone().try_into().unwrap();
 ```
 
 ## Procedures
 
 Evaluating the previous code example returns a factorial 
 [`Procedure`](proc::Procedure) which can be called from Rust. To do so, use
-the [`Procedure::call`](proc::Procedure::call) method. Procedures are 
-automatically garbage collected and implement `Send` and `Sync` and are 
-`'static` so you can hold on to them for as long as you want and put them
-anywhere.
+[`m.call`](proc::Call::call), which takes and returns handles. Procedures are
+automatically garbage collected.
 
 ```rust
 # use scheme_rs::{
-# env::TopLevelEnvironment, value::Value, proc::{ContBarrier, Procedure},
+# env::TopLevelEnvironment, value::Value, proc::{Call, RootedProcedure}, runtime::Runtime,
 # };
 # let env = TopLevelEnvironment::new_repl();
-# env.import(env.parse_import_set("(library (rnrs))").unwrap());
-# let [factorial] = env.eval(
+# let mut m = Runtime::handle().mutator();
+# env.import(&mut m, "(rnrs)").unwrap();
+# let vals = env.eval(
+#     &mut m,
 #     false,
 #     "
 #     (define (fact n)
@@ -89,19 +100,11 @@ anywhere.
 #     fact
 #     "
 # )
-# .unwrap()
-# .try_into()
 # .unwrap();
-# let factorial = factorial.cast::<Procedure>().unwrap();
-let [result] = factorial
-    .call(
-        &[Value::from(5)],
-        &mut ContBarrier::new(),
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
-let result: u64 = result.try_into().unwrap();
+# let factorial: RootedProcedure = vals[0].clone().try_into().unwrap();
+let five = m.enter(|scope| Value::new(scope, 5).root(scope));
+let results = m.call(&factorial, &[five]).unwrap();
+let result: u64 = m.enter(|scope| results[0].read(scope).try_into().unwrap());
 assert_eq!(result, 120);
 ```
 
@@ -114,41 +117,49 @@ automatically registered into a given library:
 
 ```rust
 # use scheme_rs::{
-# registry::define, value::Value, exceptions::Exception};
+# registry::define, gc::GcScope, value::Value, exceptions::Exception};
 #[define(name = "add-five", lib = "(add-five-lib)")]
-fn add_five(num: Value) -> Result<Value, Exception> {
+fn add_five<'gc>(scope: &GcScope<'gc>, num: Value<'gc>) -> Result<Value<'gc>, Exception> {
     let num: usize = num.try_into()?;
-    Ok(Value::from(num + 5))
+    Ok(Value::new(scope, num + 5))
 }
 ```
+
+The parameter of type `&GcScope` is not an argument of the Scheme procedure. A
+bridge function has one only if it needs it.
 
 Bridge functions can also optionally automatically type-check their arguments at
-run-time, so the following definition is also valid:
+run-time, and convert their result, so the following definition is also valid:
 
 ```rust
-# use scheme_rs::{
-# registry::define, value::Value, exceptions::Exception};
+# use scheme_rs::registry::define;
 #[define(name = "add-five", lib = "(add-five-lib)")]
-fn add_five(num: usize) -> Result<Value, Exception> {
-    Ok(Value::from(num + 5))
+fn add_five(num: usize) -> usize {
+    num + 5
 }
 ```
+
+A [`Value`](value::Value) and each type that holds one has a lifetime `'gc`: the
+scope in which the value is live. As with other lifetimes, a function names it
+if Rust cannot infer it for the result, as in the first example, or if two arguments must have
+the same one.
 
 Once you've defined a bridge function it can be imported and called from scheme:
 
 ```rust
 # use scheme_rs::{
-# registry::define, value::Value, exceptions::Exception, 
-# env::TopLevelEnvironment};
+# registry::define,
+# env::TopLevelEnvironment, runtime::Runtime};
 # #[define(name = "add-five", lib = "(add-five-lib)")]
-# fn add_five(num: Value) -> Result<Value, Exception> {
-#    let num: usize = num.try_into()?;
-#    Ok(Value::from(num + 5))
+# fn add_five(num: usize) -> usize {
+#    num + 5
 # }
 # fn main() {
 # let env = TopLevelEnvironment::new_repl();
-# env.import(env.parse_import_set("(library (rnrs))").unwrap());
+# let mut m = Runtime::handle().mutator();
+# env.import(&mut m, "(rnrs)").unwrap();
 let val = env.eval(
+  &mut m,
   true,
   "
   (import (add-five-lib))
@@ -156,32 +167,82 @@ let val = env.eval(
   "
 )
 .unwrap();
-assert_eq!(val[0].cast::<u64>().unwrap(), 17);
+m.enter(|scope| assert_eq!(val[0].read(scope).cast::<u64>().unwrap(), 17));
 # }
 ```
 
-Bridge functions may also take a `&mut ContBarrier` parameter and return an
-[`Application`](proc::Application), which puts them in
-[continuation-passing style](https://en.wikipedia.org/wiki/Continuation-passing_style)
-for greater flexibility and control — such as calling Scheme procedures in
-tail position.
+## Calling Scheme from a bridge function
+
+The bridge functions above are in _scope form_: the whole body is one scope, so it
+cannot run Scheme code. A function in _mutator form_ can. It takes a `&mut Mutator`,
+its arguments are handles, and it opens a scope only to read or make values:
+
+```rust
+# use scheme_rs::{
+# registry::define, exceptions::Exception, gc::{Mutator, RootedValue},
+# proc::{Call, RootedProcedure}, value::Value};
+#[define(name = "apply-and-inc", lib = "(example)")]
+fn apply_and_inc(
+    m: &mut Mutator,
+    f: RootedProcedure,
+    x: RootedValue,
+) -> Result<RootedValue, Exception> {
+    let r = m.call(&f, &[x])?;
+    m.enter(|scope| Ok(Value::new(scope, i64::try_from(r[0].read(scope))? + 1).root(scope)))
+}
+```
+
+A function in scope form can still end with a call. It returns an
+[`Application`](proc::Application), which runs after the function has returned, so
+this is a tail call:
+
+```rust
+# use scheme_rs::{registry::define, proc::{Application, Procedure}, value::Value};
+#[define(name = "apply-to", lib = "(example)")]
+fn apply_to<'gc>(f: Procedure<'gc>, x: Value<'gc>) -> Application<'gc> {
+    Application::new(f, [x])
+}
+```
+
+With a `&mut Execution` parameter, such a function can also push a continuation
+first ([continuation-passing
+style](https://en.wikipedia.org/wiki/Continuation-passing_style)). Use a tail call
+if `f` must be able to escape to a continuation from before the call: an escape
+cannot cross `m.call`.
 
 ## Values
 
 Scheme [`Values`](value::Value) can be created from most primitives and std
-library objects simply by using `From`:
+library objects with [`Value::new`](value::Value::new), which takes the scope that
+the value is for:
 
 ```rust
-# use scheme_rs::value::Value;
-let pi = Value::from(3.14159268);
-let pair = Value::cons(1, Value::cons(2, Value::null()));
+# use scheme_rs::{runtime::Runtime, value::Value};
+# Runtime::handle().mutator().enter(|scope| {
+let pi = Value::new(scope, 3.0);
+let pair = Value::cons(scope, 1, Value::cons(scope, 2, Value::null()));
+# });
 ```
 
-Rust objects that implement [`Embeddable`](records::Embeddable) can 
-be converted using `Value::from`:
+To keep a value after its scope ends, or to send it to another thread, make a
+[`RootedValue`](gc::RootedValue) of it with [`Value::root`](value::Value::root):
 
 ```rust
-# use scheme_rs::{value::Value, records::{rtd, Embeddable, RecordTypeDescriptor}, gc::Trace, exceptions::Exception};
+# use scheme_rs::{runtime::Runtime, value::Value};
+let mut mutator = Runtime::handle().mutator();
+let pi = mutator.enter(|scope| Value::new(scope, 3.0).root(scope));
+mutator.enter(|scope| assert_eq!(pi.read(scope), Value::new(scope, 3.0)));
+```
+
+A `bool`, a `char` and an integer of at most 32 bits with a sign never need the
+heap, so [`Value::immediate_from`](value::Value::immediate_from) converts them
+without a scope.
+
+Rust objects that implement [`Embeddable`](records::Embeddable) can also be
+converted with `Value::new`:
+
+```rust
+# use scheme_rs::{value::Value, records::{rtd, Embeddable, RecordTypeDescriptor}, gc::{GcScope, Trace}, exceptions::Exception, runtime::Runtime};
 # use std::sync::Arc;
 #[derive(Debug, Trace)]
 struct Vec3 {
@@ -190,12 +251,15 @@ struct Vec3 {
 }
 
 unsafe impl Embeddable for Vec3 {
-    fn rtd() -> RecordTypeDescriptor {
+    type Scoped<'gc> = Self;
+
+    fn rtd<'gc>(scope: &GcScope<'gc>) -> RecordTypeDescriptor<'gc> {
         rtd!(
+            scope,
             ty: Vec3,
             name: "vec3",
             fields: ["x", "y"],
-            constructor: |x, y| {
+            constructor: |_scope, x, y| {
                 Ok(Vec3 {
                     x: x.try_to()?,
                     y: y.try_to()?,
@@ -204,31 +268,39 @@ unsafe impl Embeddable for Vec3 {
         )
     }
     
-    fn get_field(&self, k: usize) -> Result<Value, Exception> {
+    fn get_field<'gc>(
+        this: &Self,
+        scope: &GcScope<'gc>,
+        k: usize,
+    ) -> Result<Value<'gc>, Exception> {
         match k {
-            0 => Ok(self.x.into()),
-            1 => Ok(self.y.into()),
+            0 => Ok(Value::new(scope, this.x)),
+            1 => Ok(Value::new(scope, this.y)),
             _ => unreachable!(),
         }
     }
 }
 
-let pos = Value::from(Vec3 { x: 1.0, y: 2.0 });
+# Runtime::handle().mutator().enter(|scope| {
+let pos = Value::new(scope, Vec3 { x: 1.0, y: 2.0 });
+# });
 ```
 
 `Values` can be converted back to primitive Rust types with the 
-- [`cast_to`](value::Value::cast_to)
+- [`cast`](value::Value::cast)
 - and [`try_to`](value::Value::try_to) functions.
 
-The `cast_to` function converts values to `Option<_>`, and `try_to` 
+The `cast` function converts values to `Option<_>`, and `try_to` 
 provides more detailed error conditions of the conversion failure. To recover an
 embedded Rust type, cast to an [`Embedded<T>`](records::Embedded), e.g.
 `value.try_to::<Embedded<Vec3>>()`.
 
 ```rust
-# use scheme_rs::value::Value;
-# let pi = Value::from(3.14159268);
-assert_eq!(pi.cast::<f64>(), Some(3.14159268));
+# use scheme_rs::{runtime::Runtime, value::Value};
+# Runtime::handle().mutator().enter(|scope| {
+# let pi = Value::new(scope, 3.0);
+assert_eq!(pi.cast::<f64>(), Some(3.0));
+# });
 ```
 
 See [the `value` module for more information](value).
@@ -239,46 +311,3 @@ See [the `value` module for more information](value).
 All scheme-rs functions that return an error return an [`Exception`](exceptions)
 which adhere to the scheme condition system. See
 [the `exceptions` module for more information](exceptions).
-
-# Mutable references
-
-scheme-rs supports accessing mutable variables via the [`ContBarrier`](proc) 
-parameter. Mutable variables are called "params" in scheme-rs due to their 
-similarity to [dynamic parameters](https://srfi.schemers.org/srfi-39/srfi-39.html).
-
-Creating a new mutable references enforces a new continuation barrier.
-
-```rust
-# use scheme_rs::{
-# registry::define, value::Value, exceptions::Exception, 
-# env::TopLevelEnvironment,
-# proc::{Application, ContBarrier, Procedure, Args}}; 
-#[define(name = "inc", lib = "(example)")]
-pub fn inc(barrier: &mut ContBarrier) -> Result<Application, Exception> {
-    let var = {
-        let var: &mut u32 = barrier.get_param("var").unwrap().downcast_mut().unwrap();
-        *var += 1;
-        *var
-    };
-    Ok(barrier.call_cont(Args::pack([Value::from(var)])))
-}
-
-#[define(name = "call-with-var", lib = "(example)")]
-pub fn call_with_var(
-    thunk: Procedure,
-    barrier: &mut ContBarrier,
-) -> Result<Application, Exception> {
-    // Set up the new dynamic state and add the param
-    let result = {
-        let mut var = 0u32;
-        let mut new_barrier = ContBarrier::from(barrier.save());
-        new_barrier.add_param("var", &mut var);
-    
-        // Call the thunk arg with the new dyn state:
-        thunk.call(&[], &mut new_barrier)?
-    };
-
-    // Return to the continuation:
-    Ok(barrier.call_cont(Args::pack(result)))
-}
-```

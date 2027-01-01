@@ -1,6 +1,8 @@
 use scheme_rs::{
     env::TopLevelEnvironment,
-    proc::{ContBarrier, Procedure},
+    gc::Mutator,
+    proc::{Call, RootedProcedure},
+    runtime::Runtime,
     value::Expect1,
 };
 
@@ -8,9 +10,10 @@ use criterion::*;
 use scheme_rs_macros::{maybe_async, maybe_await};
 
 #[maybe_async]
-fn yin_yang_fn() -> Procedure {
+fn yin_yang_fn(m: &mut Mutator) -> RootedProcedure {
     let repl = TopLevelEnvironment::new_repl();
-    maybe_await!(repl.eval(
+    let run = maybe_await!(repl.eval(
+        m,
         true,
         "
         (import (benches yin-yang))
@@ -19,29 +22,35 @@ fn yin_yang_fn() -> Procedure {
     ))
     .unwrap()
     .expect1()
-    .unwrap()
+    .unwrap();
+    m.enter(|scope| RootedProcedure::new(scope, run.read(scope).try_into().unwrap()))
 }
 
 #[cfg(not(feature = "async"))]
 fn yin_yang_benchmark(c: &mut Criterion) {
     // Set up and compile the closure
-    let proc = yin_yang_fn();
+    let m = &mut Runtime::handle().mutator();
+    let proc = yin_yang_fn(m);
 
-    c.bench_function("yin_yang", |b| {
-        b.iter(|| proc.call(&[], &mut ContBarrier::new()));
-    });
+    c.bench_function("yin_yang", |b| b.iter(|| m.call(&proc, &[])));
 }
 
 #[cfg(feature = "async")]
 fn yin_yang_benchmark(c: &mut Criterion) {
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
     // Set up and compile the closure
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let proc = runtime.block_on(async move { yin_yang_fn().await });
+    let mut m = Runtime::handle().mutator();
+    let proc = runtime.block_on(yin_yang_fn(&mut m));
+    let m = Arc::new(Mutex::new(m));
 
     c.bench_function("yin_yang", |b| {
         b.to_async(&runtime).iter(|| {
             let val = proc.clone();
-            async move { val.call(&[], &mut ContBarrier::new()).await }
+            let m = m.clone();
+            async move { m.lock().await.call(&val, &[]).await }
         })
     });
 }

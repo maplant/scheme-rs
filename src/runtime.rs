@@ -4,6 +4,11 @@
 //! scheme-rs. It contains a registry of libraries and the memory associated
 //! with the JIT compiled [`Procedures`](Procedure).
 
+#[cfg(not(feature = "async"))]
+use crate::gc::root_values;
+#[cfg(feature = "async")]
+use crate::proc::run_async;
+
 use crate::{
     ast::{Definitions, Primitive},
     cps::{
@@ -12,28 +17,36 @@ use crate::{
             JitContEntryFn, JitUserEntryFn, RuntimeFunctionsBuilder, codegen_jit_cont_entry_fn,
             codegen_jit_user_entry_fn,
         },
-        compile::Compiler,
+        compile::evaluate,
     },
     env::{Environment, Global, Scope, TopLevelEnvironment},
     exceptions::{Exception, SourceCache, raise},
-    gc::{Gc, Trace, init_gc},
+    gc::{GcScope, Mutator, RootedValue, Trace, branded, heap, init_gc, register_roots},
     hashtables::EqualHashSet,
     lists::Pair,
-    num::{self, Number, NumberInner, SimpleNumber},
-    ports::{BufferMode, Port, Transcoder},
+    num::{self, NumberObject, NumberRef},
+    ports::{poll_immediate, with_text_outside},
     proc::{
-        Application, Args, ContBarrier, FuncPtr, ProcDebugInfo, Procedure, ProcedureInner,
+        Application, Args, Execution, Frame, FuncPtr, ProcDebugInfo, Procedure, ProcedureInner,
         ReturnAddress, UserPtr,
     },
     registry::Registry,
     symbols::Symbol,
-    syntax::{Span, Syntax},
+    syntax::{Span, Syntax, parse::Parser},
     value::{Cell, FIXNUM_SHIFT, TAG, Tag, UnpackedValue, Value, decode_flonum},
 };
 use cranelift_jit::{ArenaMemoryProvider, JITModule};
-use parking_lot::{Mutex, MutexGuard, RwLock};
+use parking_lot::Mutex;
+use scheme_rs_gc::{HeapObject, Roots, needs_barrier};
 use scheme_rs_macros::{maybe_async, maybe_await, runtime_fn};
-use std::{collections::HashSet, mem::ManuallyDrop, path::Path, ptr::NonNull, sync::LazyLock};
+use std::{
+    collections::HashSet,
+    fs::read,
+    mem::ManuallyDrop,
+    path::Path,
+    ptr::NonNull,
+    sync::{Arc, OnceLock},
+};
 
 /// Scheme-rs core runtime
 ///
@@ -77,78 +90,111 @@ impl Runtime {
     /// Creates a handle to the application's runtime, initializing the garbage
     /// collector and creating a default registry with the bridge functions
     /// populated.
+    ///
+    /// # Panics
+    ///
+    /// If the first call is in a scope, which is of another heap.
     pub fn handle() -> Self {
-        static APP_RUNTIME: LazyLock<RuntimeInner> = LazyLock::new(RuntimeInner::new);
-        Self(&APP_RUNTIME)
+        static APP_RUNTIME: OnceLock<&'static RuntimeInner> = OnceLock::new();
+        if let Some(runtime) = APP_RUNTIME.get() {
+            return Self(runtime);
+        }
+        // Outside the scope: `shutdown_gc` holds the lock that this takes while
+        // it waits for the collector.
+        let _ = init_gc();
+        // The runtime is made in a scope, as the value of a `StaticEmbedded` is.
+        heap().mutator().enter(|scope| {
+            Self(APP_RUNTIME.get_or_init(|| {
+                let runtime = Box::leak(Box::new(RuntimeInner::new(scope)));
+                register_roots(runtime);
+                runtime
+            }))
+        })
+    }
+
+    /// Makes the context that a thread needs to use Scheme values:
+    /// [`Mutator::enter`] opens a scope, in which values live. Keep one for each
+    /// thread.
+    pub fn mutator(self) -> Mutator {
+        heap().mutator()
     }
 
     /// Run a program at the given location and return the values.
+    ///
+    /// # Panics
+    ///
+    /// If the thread is in a scope.
     #[maybe_async]
-    pub fn run_program(self, path: &Path) -> Result<Vec<Value>, Exception> {
-        #[cfg(not(feature = "async"))]
-        use std::fs::File;
-
-        #[cfg(feature = "tokio")]
-        use tokio::fs::File;
-
+    pub fn run_program(self, m: &mut Mutator, path: &Path) -> Result<Vec<RootedValue>, Exception> {
         let progm = TopLevelEnvironment::new_program(path);
         let inner_scope = Scope::new();
         let env = Environment::new_program_contour(&progm, inner_scope);
 
         let mut form = {
-            let port = Port::new(
-                path.display(),
-                maybe_await!(File::open(path)).map_err(Exception::io_error)?,
-                BufferMode::Block,
-                Some(Transcoder::native()),
-            );
+            let text = read(path).map_err(Exception::io_error)?;
             let file_name = path.file_name().unwrap().to_str().unwrap_or("<unknown>");
             let span = Span::new(file_name);
-            maybe_await!(port.all_sexprs(span)).map_err(Exception::from)?
+            with_text_outside(m, text, |session| {
+                poll_immediate(Parser::new(session, span).all_sexprs())
+            })?
         };
 
-        form.add_scope(progm.scope());
-        form.add_scope(inner_scope);
+        form.add_scope(m, progm.scope());
+        form.add_scope(m, inner_scope);
 
         // Check if the first form is an import
-        let add_rnrs_import = if let Some(first_form) = form.car()
-            && let Some(Syntax::Identifier { ident, .. }) = first_form.car()
-            && let Some(binding) = ident.resolve()
-        {
-            env.lookup_primitive(binding) != Some(Primitive::Import)
-        } else {
-            true
-        };
+        let add_rnrs_import = m.enter(|scope| {
+            let form = form.read(scope);
+            if let Some(first_form) = form.car()
+                && let Some(ident) = first_form.car().and_then(Syntax::as_ident)
+                && let Some(binding) = ident.resolve()
+            {
+                env.lookup_primitive(binding) != Some(Primitive::Import)
+            } else {
+                true
+            }
+        });
 
         // If the first form is not an import, import (rnrs)
         if add_rnrs_import {
-            maybe_await!(env.import(env.parse_import_set("(library (rnrs))")?))?;
+            let rnrs = m.enter(|scope| env.parse_import_set(scope, "(library (rnrs))"))?;
+            maybe_await!(env.import_set(m, rnrs))?;
         }
 
         let mut mutable_vars = HashSet::default();
-        let body = maybe_await!(Definitions::parse_lib_body(&form, &env, &mut mutable_vars))?;
+        let body = maybe_await!(Definitions::parse_lib_body(
+            m,
+            &form,
+            &env,
+            &mut mutable_vars
+        ))?;
 
-        maybe_await!(Compiler::new(mutable_vars).compile(self, &body))
+        maybe_await!(evaluate(m, mutable_vars, &body))
     }
 
     // TODO: Move to registry:
 
     /// Define a library from Rust code. Useful if file system access is disabled.
+    ///
+    /// # Panics
+    ///
+    /// If the thread is in a scope.
     #[cfg(not(feature = "async"))]
     #[track_caller]
-    pub fn def_lib(&self, lib: &str) -> Result<(), Exception> {
+    pub fn def_lib(&self, m: &mut Mutator, lib: &str) -> Result<(), Exception> {
         use std::panic::Location;
 
-        self.get_registry().def_lib(lib, Location::caller().file())
+        self.get_registry()
+            .def_lib(m, lib, Location::caller().file())
     }
 
     /// Define a library from Rust code. Useful if file system access is disabled.
     #[cfg(feature = "async")]
-    pub async fn def_lib(&self, lib: &str) -> Result<(), Exception> {
+    pub async fn def_lib(&self, m: &mut Mutator, lib: &str) -> Result<(), Exception> {
         use std::panic::Location;
 
         self.get_registry()
-            .def_lib(lib, Location::caller().file())
+            .def_lib(m, lib, Location::caller().file())
             .await
     }
 
@@ -156,46 +202,79 @@ impl Runtime {
         self.0.registry.clone()
     }
 
-    #[maybe_async]
-    pub(crate) fn compile_expr(&self, expr: Cps) -> Result<Vec<Value>, Exception> {
+    #[cfg(not(feature = "async"))]
+    pub(crate) fn compile_expr(
+        &self,
+        m: &mut Mutator,
+        expr: Cps,
+    ) -> Result<Vec<RootedValue>, Exception> {
         let (completion_tx, completion_rx) = completion();
         let task = CompilationTask {
             completion_tx,
             compilation_unit: expr,
         };
         let sender = { self.0.compilation_buffer_tx.clone() };
-        let _ = maybe_await!(sender.send(task));
-        let jit = maybe_await!(recv_continuation(completion_rx));
-        let mut barrier = ContBarrier::new();
-        let app = self.enter_jit_cont(jit, Args::empty(), &mut barrier);
-        maybe_await!(app.eval(&mut barrier))
+        let jit = run_compilation_task(m, sender, task, completion_rx);
+        m.enter(|scope| {
+            let mut exec = Execution::new(scope);
+            let app = unsafe { self.enter_jit_cont(jit, Args::empty(), &mut exec) };
+            let results = unsafe { app.eval(&mut exec) }?;
+            Ok(root_values(scope, results))
+        })
     }
 
-    pub(crate) fn enter_jit_cont(
+    #[cfg(feature = "async")]
+    pub(crate) async fn compile_expr(
+        &self,
+        m: &mut Mutator,
+        expr: Cps,
+    ) -> Result<Vec<RootedValue>, Exception> {
+        let (completion_tx, completion_rx) = completion();
+        let task = CompilationTask {
+            completion_tx,
+            compilation_unit: expr,
+        };
+        let sender = { self.0.compilation_buffer_tx.clone() };
+        let jit = run_compilation_task(m, sender, task, completion_rx).await;
+        run_async(m, move |_, exec| unsafe {
+            self.enter_jit_cont(jit, Args::empty(), exec)
+        })
+        .await
+    }
+
+    /// # Safety
+    ///
+    /// The code can pause: as for [`Procedure::call`].
+    pub(crate) unsafe fn enter_jit_cont<'gc>(
         &self,
         jit: ReturnAddress,
-        args: Args,
-        barrier: &mut ContBarrier,
-    ) -> Application {
+        args: Args<'gc>,
+        exec: &mut Execution<'gc>,
+    ) -> Application<'gc> {
         let Args([arg1, arg2, arg3, arg4, argn]) = args;
-        (self.0.jit_cont_entry_fn)(jit, arg1, arg2, arg3, arg4, argn, barrier);
-        unsafe { barrier.out.assume_init_read() }
+        (self.0.jit_cont_entry_fn)(jit, arg1, arg2, arg3, arg4, argn, exec);
+        unsafe { exec.out.assume_init_read() }
     }
 
-    pub(crate) fn enter_jit_user(
+    /// # Safety
+    ///
+    /// The code can pause: as for [`Procedure::call`].
+    pub(crate) unsafe fn enter_jit_user<'gc>(
         &self,
         jit: UserPtr,
-        proc: Procedure,
-        args: Args,
-        barrier: &mut ContBarrier,
-    ) -> Application {
+        proc: Procedure<'gc>,
+        args: Args<'gc>,
+        exec: &mut Execution<'gc>,
+    ) -> Application<'gc> {
         let Args([arg1, arg2, arg3, arg4, argn]) = args;
-        (self.0.jit_user_entry_fn)(jit, proc, arg1, arg2, arg3, arg4, argn, barrier);
-        unsafe { barrier.out.assume_init_read() }
+        (self.0.jit_user_entry_fn)(jit, proc, arg1, arg2, arg3, arg4, argn, exec);
+        unsafe { exec.out.assume_init_read() }
     }
 
-    pub fn source_cache(&self) -> MutexGuard<'_, SourceCache> {
-        self.0.source_cache.lock()
+    /// Stores the text of a source that is not a file, so that an error message can
+    /// show its lines. `file_name` is that of the [`Span`]s of the source.
+    pub fn store_source(&self, file_name: Arc<str>, text: &str) {
+        self.0.source_cache.store(file_name, text);
     }
 }
 
@@ -226,17 +305,17 @@ pub(crate) struct RuntimeInner {
     pub(crate) registry: Registry,
     /// Channel to compilation task
     compilation_buffer_tx: CompilationBufferTx,
-    pub(crate) constants_pool: Mutex<EqualHashSet>,
-    pub(crate) globals_pool: Mutex<HashSet<Global>>,
-    pub(crate) source_cache: Mutex<SourceCache>,
+    constants_pool: Mutex<EqualHashSet<'static>>,
+    globals_pool: Mutex<HashSet<Global>>,
+    pub(crate) source_cache: SourceCache,
     /// Functions for jumping into JIT code
     jit_cont_entry_fn: JitContEntryFn,
     jit_user_entry_fn: JitUserEntryFn,
 }
 
-impl Default for RuntimeInner {
-    fn default() -> Self {
-        Self::new()
+unsafe impl Roots for RuntimeInner {
+    fn visit_roots(&self, visitor: &mut dyn FnMut(HeapObject)) {
+        unsafe { self.constants_pool.lock().visit_children(visitor) }
     }
 }
 
@@ -253,10 +332,7 @@ fn compilation_buffer() -> (CompilationBufferTx, CompilationBufferRx) {
 }
 
 impl RuntimeInner {
-    fn new() -> Self {
-        // Ensure the GC is initialized:
-        init_gc();
-
+    fn new(scope: &GcScope<'_>) -> Self {
         // Obtain the JIT entry functions:
         let mut module = make_jit_module();
         let jit_cont_entry_fn = codegen_jit_cont_entry_fn(&mut module);
@@ -267,14 +343,29 @@ impl RuntimeInner {
         std::thread::spawn(move || compilation_task(module, compilation_buffer_rx));
 
         RuntimeInner {
-            registry: Registry::new(),
+            registry: Registry::new(scope),
             compilation_buffer_tx,
             constants_pool: Mutex::new(EqualHashSet::new()),
             globals_pool: Mutex::new(HashSet::new()),
-            source_cache: Mutex::new(SourceCache::default()),
+            source_cache: SourceCache::default(),
             jit_cont_entry_fn,
             jit_user_entry_fn,
         }
+    }
+
+    /// Keeps a constant of compiled code alive. Returns the equal value that
+    /// the pool holds, for the code to refer to.
+    pub(crate) fn pool_constant<'gc>(&self, scope: &GcScope<'gc>, val: Value<'gc>) -> *const () {
+        let mut pool = self.constants_pool.lock();
+        let pool = unsafe { branded(scope, NonNull::from(&mut *pool)).as_mut() };
+        pool.insert(val);
+        Value::as_raw(pool.get(&val))
+    }
+
+    /// Keeps a global of compiled code alive. Returns its cell.
+    pub(crate) fn pool_global(&self, scope: &GcScope<'_>, global: &Global) -> *const () {
+        self.globals_pool.lock().insert(global.clone());
+        Value::as_raw(&global.val.read(scope).into_value())
     }
 }
 
@@ -298,13 +389,26 @@ fn completion() -> (CompletionTx, CompletionRx) {
     tokio::sync::oneshot::channel()
 }
 
+/// The caller must be outside of a scope, because the compile thread enters one.
 #[cfg(not(feature = "async"))]
-fn recv_continuation(rx: CompletionRx) -> ReturnAddress {
+fn run_compilation_task(
+    _: &Mutator,
+    tx: CompilationBufferTx,
+    task: CompilationTask,
+    rx: CompletionRx,
+) -> ReturnAddress {
+    let _ = tx.send(task);
     rx.recv().unwrap()
 }
 
 #[cfg(feature = "async")]
-async fn recv_continuation(rx: CompletionRx) -> ReturnAddress {
+async fn run_compilation_task(
+    _: &mut Mutator,
+    tx: CompilationBufferTx,
+    task: CompilationTask,
+    rx: CompletionRx,
+) -> ReturnAddress {
+    let _ = tx.send(task).await;
     rx.await.unwrap()
 }
 
@@ -334,12 +438,14 @@ fn make_jit_module() -> JITModule {
         .set("log2_min_function_alignment", "4")
         .unwrap();
 
-    // Enable pinned registers for the continuation barrier:
+    // Enable pinned registers for the execution:
     flag_builder.set("enable_pinned_reg", "true").unwrap();
 
     // Cranelift's tail call implementation requires frame pointers:
     flag_builder.set("preserve_frame_pointers", "true").unwrap();
 
+    // The verifier finds only errors of our code generation, and takes a quarter of
+    // the time of a compilation:
     let verify = cfg!(debug_assertions).to_string();
     flag_builder.set("enable_verifier", &verify).unwrap();
 
@@ -376,6 +482,7 @@ fn compilation_task(mut module: JITModule, mut compilation_queue_rx: Compilation
     }
 
     let runtime_funcs = runtime_funcs_builder.build().unwrap();
+    let mut mutator = heap().mutator();
 
     while let Some(task) = recv_compilation_task(&mut compilation_queue_rx) {
         let CompilationTask {
@@ -383,7 +490,7 @@ fn compilation_task(mut module: JITModule, mut compilation_queue_rx: Compilation
             compilation_unit,
         } = task;
 
-        let proc = compilation_unit.compile(&runtime_funcs, &mut module);
+        let proc = compilation_unit.compile(&mut mutator, &runtime_funcs, &mut module);
 
         let _ = completion_tx.send(proc);
     }
@@ -417,33 +524,38 @@ impl RuntimeFn {
 
 inventory::collect!(RuntimeFn);
 
+/// The scope of a runtime function that JIT code called.
+///
+/// # Safety
+///
+/// `exec` is the pinned register of that code.
+pub(crate) unsafe fn scope_of<'gc>(exec: *mut Execution<'gc>) -> GcScope<'gc> {
+    unsafe { exec.as_ref().unwrap_unchecked() }.scope()
+}
+
+/// Waits for a stop as [`GcScope::park`] does. `values` are those that the frame of the JIT code
+/// has.
+#[runtime_fn]
+unsafe extern "C" fn park<'gc>(
+    exec: *mut Execution<'gc>,
+    values: *const Value<'gc>,
+    num_values: u32,
+) {
+    unsafe {
+        let exec = exec.as_ref().unwrap_unchecked();
+        exec.scope().park(&Frame {
+            exec,
+            values,
+            num_values,
+        })
+    }
+}
+
 /// Allocate a new Gc with a value of undefined
 #[runtime_fn]
-unsafe extern "C" fn alloc_cell() -> *const () {
-    Value::into_raw(Cell::new(Value::undefined()).into_value())
-}
-
-/// Read the value of a Cell.
-#[runtime_fn]
-unsafe extern "C" fn read_cell(cell: *const ()) -> *const () {
-    unsafe {
-        let lock = &*((cell as usize & !TAG) as *const RwLock<Value>);
-        Value::into_raw(lock.read().clone())
-    }
-}
-
-/// Increment the reference count of a value, returning it
-#[runtime_fn]
-unsafe extern "C" fn clonev(val: *const ()) -> *const () {
-    unsafe { Value::into_raw(Value::from_raw_inc_rc(val)) }
-}
-
-/// Drop a value, decrementing its reference count
-#[runtime_fn]
-unsafe extern "C" fn dropv(val: *const ()) {
-    unsafe {
-        drop(Value::from_raw(val));
-    }
+unsafe extern "C" fn alloc_cell(exec: *mut Execution) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
+    Value::into_raw(Cell::new(scope, Value::undefined()).into_value())
 }
 
 /// Create a boxed application.
@@ -455,7 +567,7 @@ unsafe extern "C" fn apply(
     arg3: *const (),
     arg4: *const (),
     argn: *const (),
-    barrier: *mut ContBarrier,
+    exec: *mut Execution,
 ) {
     unsafe {
         let args = Args([
@@ -466,49 +578,55 @@ unsafe extern "C" fn apply(
             Value::from_raw(argn),
         ]);
 
-        let barrier = barrier.as_mut().unwrap_unchecked();
+        let exec = exec.as_mut().unwrap_unchecked();
 
-        let op = match Value::from_raw_inc_rc(op).unpack() {
+        let op = match Value::from_raw(op).unpack() {
             UnpackedValue::Procedure(op) => op,
             x => {
-                let raised = raise(Exception::invalid_operator(&x.type_name()).into(), barrier);
-                barrier.apply(raised);
+                let raised = raise(Exception::invalid_operator(&x.type_name()), exec);
+                exec.apply(raised);
                 return;
             }
         };
 
-        barrier.apply(Application::new(op, args));
+        exec.apply(Application::new(op, args));
     }
+}
+
+/// Slow path for `eq?` when either operand is a Record, Cell, or ReturnAddress.
+#[runtime_fn]
+unsafe extern "C" fn eq_slow(lhs: *const (), rhs: *const ()) -> *const () {
+    let lhs = unsafe { Value::from_raw(lhs) };
+    let rhs = unsafe { Value::from_raw(rhs) };
+    Value::into_raw(Value::immediate_from(lhs.eq(&rhs)))
 }
 
 /// Return a pointer to a cranelift ABI function that can be tail-called, or a
 /// null ptr if it cannot.
 #[runtime_fn]
 unsafe extern "C" fn tail_callable(op: *const ()) -> Option<NonNull<u8>> {
-    unsafe {
-        let op = ManuallyDrop::new(Value::from_raw(op));
-        if let UnpackedValue::Procedure(proc) = &*op.unpacked_ref()
-            && let FuncPtr::User(func) = proc.0.func
-        {
-            Some(func.0)
-        } else {
-            None
-        }
+    if (op.addr() & TAG) != Tag::Procedure as usize {
+        return None;
+    }
+    let ptr = op.map_addr(|raw| raw & !TAG) as *const ProcedureInner;
+    match unsafe { (*ptr).func } {
+        FuncPtr::User(func) => Some(func.0),
+        _ => None,
     }
 }
 
 /// Pop the top environment value off the call stack.
 #[runtime_fn]
-unsafe extern "C" fn pop_env(barrier: *mut ContBarrier) -> *const () {
-    unsafe { Value::into_raw(barrier.as_mut().unwrap_unchecked().pop_env()) }
+unsafe extern "C" fn pop_env(exec: *mut Execution) -> *const () {
+    unsafe { Value::into_raw(exec.as_mut().unwrap_unchecked().pop_env()) }
 }
 
 /// Push a value to the top of the call stack.
 #[runtime_fn]
-unsafe extern "C" fn push_env(barrier: *mut ContBarrier, val: *const ()) {
+unsafe extern "C" fn push_env(exec: *mut Execution, val: *const ()) {
     unsafe {
-        let barrier = barrier.as_mut().unwrap_unchecked();
-        barrier.call_stack.push(Value::from_raw_inc_rc(val));
+        let exec = exec.as_mut().unwrap_unchecked();
+        exec.push_env(Value::from_raw(val));
     }
 }
 
@@ -521,7 +639,7 @@ unsafe extern "C" fn raise_wrong_num_args(
     arg4: *const (),
     argn: *const (),
     num_required: u32,
-    barrier: *mut ContBarrier,
+    exec: *mut Execution,
 ) {
     unsafe {
         let args = Args([
@@ -532,39 +650,45 @@ unsafe extern "C" fn raise_wrong_num_args(
             Value::from_raw(argn),
         ]);
         let provided = args.len();
-        let barrier = barrier.as_mut().unwrap_unchecked();
+        let exec = exec.as_mut().unwrap_unchecked();
         let app = raise(
-            Exception::wrong_num_of_args(num_required as usize, provided).into(),
-            barrier,
+            Exception::wrong_num_of_args(num_required as usize, provided),
+            exec,
         );
-        barrier.apply(app);
+        exec.apply(app);
     }
 }
 
 /// Get a frame from a procedure and a span
 #[cfg(feature = "continuation-marks")]
 #[runtime_fn]
-unsafe extern "C" fn get_frame(op: *const (), span: *const ()) -> *const () {
+unsafe extern "C" fn get_frame<'gc>(
+    op: *const (),
+    span: *const (),
+    exec: *mut Execution<'gc>,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     unsafe {
         use std::collections::BTreeSet;
 
         use crate::{records::Embedded, syntax::Identifier};
 
-        let op = Value::from_raw_inc_rc(op);
+        let op = Value::from_raw(op);
         let Some(op) = op.cast::<Procedure>() else {
             return Value::into_raw(Value::null());
         };
-        let span = Value::from_raw_inc_rc(span);
+        let span = Value::from_raw(span);
         let span = span.cast::<Embedded<Span>>().unwrap();
-        let frame = Syntax::Identifier {
-            ident: Identifier {
+        let frame = Syntax::from_ident(
+            scope,
+            Identifier {
                 sym: op
                     .get_debug_info()
                     .map_or_else(|| Symbol::intern("<lambda>"), |dbg| dbg.name),
                 scopes: BTreeSet::new(),
             },
-            span: span.as_ref().clone(),
-        };
+            span.as_ref().clone(),
+        );
         Value::into_raw(Value::from(frame))
     }
 }
@@ -575,13 +699,13 @@ unsafe extern "C" fn get_frame(op: *const (), span: *const ()) -> *const () {
 unsafe extern "C" fn set_continuation_mark(
     _tag: *const (),
     _val: *const (),
-    _barrier: *mut ContBarrier,
+    _exec: *mut Execution,
 ) {
     /*
     unsafe {
-        let tag = Value::from_raw_inc_rc(tag);
-        let val = Value::from_raw_inc_rc(val);
-        barrier
+        let tag = Value::from_raw(tag);
+        let val = Value::from_raw(val);
+        exec
             .as_mut()
             .unwrap()
             .set_continuation_mark(tag.cast().unwrap(), val);
@@ -591,31 +715,36 @@ unsafe extern "C" fn set_continuation_mark(
 
 /// Create a boxed application that simply returns its arguments
 #[runtime_fn]
-pub(crate) unsafe extern "C" fn halt(args: *const (), barrier: *mut ContBarrier) {
+pub(crate) unsafe extern "C" fn halt(args: *const (), exec: *mut Execution) {
     unsafe {
         let args = ManuallyDrop::new(Value::from_raw(args));
-        barrier
-            .as_mut()
+        exec.as_mut()
             .unwrap_unchecked()
-            .apply(Application::halt_ok(Args::from_list((*args).clone())));
+            .apply(Application::halt_ok(Args::from_list(*args)));
     }
 }
 
 /// Replace the value pointed to at to with the value contained in from.
 #[runtime_fn]
-unsafe extern "C" fn store(from: *const (), to: *const ()) {
+unsafe extern "C" fn store(from: *const (), to: *const (), exec: *mut Execution) {
+    let scope = unsafe { &scope_of(exec) };
     unsafe {
         // We do not need to increment the ref count for to, it is dropped
         // immediately.
-        let from = Value::from_raw_inc_rc(from);
+        let from = Value::from_raw(from);
         let to: ManuallyDrop<Cell> = ManuallyDrop::new(Value::from_raw(to).try_into().unwrap());
-        to.set(from);
+        to.set(scope, from);
     }
 }
 
 /// Return the car of the argument
 #[runtime_fn]
-unsafe extern "C" fn car(val: *const (), error: *mut Value) -> *const () {
+unsafe extern "C" fn car<'gc>(
+    val: *const (),
+    error: *mut Value<'gc>,
+    exec: *mut Execution<'gc>,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     unsafe {
         let val = ManuallyDrop::new(Value::from_raw(val));
         if let Some(car) = val.borrow_pair().map(|p| p.car()) {
@@ -624,7 +753,7 @@ unsafe extern "C" fn car(val: *const (), error: *mut Value) -> *const () {
         match val.try_to::<Pair>() {
             Ok(pair) => Value::into_raw(pair.car()),
             Err(condition) => {
-                error.write(condition.into());
+                error.write(Value::new(scope, condition));
                 Value::into_raw(Value::undefined())
             }
         }
@@ -633,7 +762,12 @@ unsafe extern "C" fn car(val: *const (), error: *mut Value) -> *const () {
 
 /// Return the cdr of the argument
 #[runtime_fn]
-unsafe extern "C" fn cdr(val: *const (), error: *mut Value) -> *const () {
+unsafe extern "C" fn cdr<'gc>(
+    val: *const (),
+    error: *mut Value<'gc>,
+    exec: *mut Execution<'gc>,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     unsafe {
         let val = ManuallyDrop::new(Value::from_raw(val));
         if let Some(cdr) = val.borrow_pair().map(|p| p.cdr()) {
@@ -642,7 +776,7 @@ unsafe extern "C" fn cdr(val: *const (), error: *mut Value) -> *const () {
         match val.try_to::<Pair>() {
             Ok(pair) => Value::into_raw(pair.cdr()),
             Err(condition) => {
-                error.write(condition.into());
+                error.write(Value::new(scope, condition));
                 Value::into_raw(Value::undefined())
             }
         }
@@ -651,34 +785,45 @@ unsafe extern "C" fn cdr(val: *const (), error: *mut Value) -> *const () {
 
 /// Return the cons of the two arguments
 #[runtime_fn]
-unsafe extern "C" fn cons(car: *const (), cdr: *const ()) -> *const () {
+unsafe extern "C" fn cons(car: *const (), cdr: *const (), exec: *mut Execution) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     unsafe {
-        let car = Value::from_raw_inc_rc(car);
-        let cdr = Value::from_raw_inc_rc(cdr);
-        Value::into_raw(Value::from(Pair::mutable(car, cdr)))
+        let car = Value::from_raw(car);
+        let cdr = Value::from_raw(cdr);
+        Value::into_raw(Value::from(Pair::mutable(scope, car, cdr)))
     }
 }
 
 /// Return the arguments appended together as a list.
 #[runtime_fn]
-unsafe extern "C" fn append(vals: *const *const (), num_vals: u32, error: *mut Value) -> *const () {
-    unsafe fn append_raw(vals: *const *const (), num_vals: u32) -> Result<Value, Exception> {
+unsafe extern "C" fn append<'gc>(
+    vals: *const *const (),
+    num_vals: u32,
+    error: *mut Value<'gc>,
+    exec: *mut Execution<'gc>,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
+    unsafe fn append_raw<'gc>(
+        scope: &GcScope<'gc>,
+        vals: *const *const (),
+        num_vals: u32,
+    ) -> Result<Value<'gc>, Exception> {
         unsafe {
             if num_vals == 0 {
                 return Ok(Value::null());
             }
             let first = ManuallyDrop::new(Value::from_raw(vals.read()));
             if num_vals == 1 {
-                return Ok((*first).clone());
+                return Ok(*first);
             }
-            crate::lists::append(&first, append_raw(vals.add(1), num_vals - 1)?)
+            crate::lists::append(scope, &first, append_raw(scope, vals.add(1), num_vals - 1)?)
         }
     }
 
-    match unsafe { append_raw(vals, num_vals) } {
+    match unsafe { append_raw(scope, vals, num_vals) } {
         Ok(lst) => Value::into_raw(lst),
         Err(e) => unsafe {
-            error.write(e.into());
+            error.write(Value::new(scope, e));
             Value::into_raw(Value::undefined())
         },
     }
@@ -686,12 +831,18 @@ unsafe extern "C" fn append(vals: *const *const (), num_vals: u32, error: *mut V
 
 /// Return the proper list of the arguments
 #[runtime_fn]
-unsafe extern "C" fn list(vals: *const *const (), num_vals: u32) -> *const () {
+unsafe extern "C" fn list(
+    vals: *const *const (),
+    num_vals: u32,
+    exec: *mut Execution,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     let mut list = Value::null();
     unsafe {
         for i in (0..num_vals).rev() {
             list = Value::from(Pair::mutable(
-                Value::from_raw_inc_rc(vals.add(i as usize).read()),
+                scope,
+                Value::from_raw(vals.add(i as usize).read()),
                 list,
             ));
         }
@@ -701,25 +852,25 @@ unsafe extern "C" fn list(vals: *const *const (), num_vals: u32) -> *const () {
 
 /// Call the continuation at the top of the stack.
 #[runtime_fn]
-unsafe extern "C" fn call_continuation(
-    arg1: Value,
-    arg2: Value,
-    arg3: Value,
-    arg4: Value,
-    argn: Value,
-    barrier: *mut ContBarrier<'_>,
+unsafe extern "C" fn call_continuation<'gc>(
+    arg1: Value<'gc>,
+    arg2: Value<'gc>,
+    arg3: Value<'gc>,
+    arg4: Value<'gc>,
+    argn: Value<'gc>,
+    exec: *mut Execution<'gc>,
 ) {
     unsafe {
-        let barrier = barrier.as_mut().unwrap_unchecked();
-        let app = barrier.call_cont(Args([arg1, arg2, arg3, arg4, argn]));
-        barrier.apply(app)
+        let exec = exec.as_mut().unwrap_unchecked();
+        let app = exec.call_cont(Args([arg1, arg2, arg3, arg4, argn]));
+        exec.apply(app)
     }
 }
 
 /// Pop the JIT continuation at the top of the stack, returning null if none exists.
 #[runtime_fn]
-unsafe extern "C" fn pop_return_address(barrier: *mut ContBarrier) -> Option<ReturnAddress> {
-    unsafe { barrier.as_mut().unwrap().pop_return_address() }
+unsafe extern "C" fn pop_return_address(exec: *mut Execution) -> Option<ReturnAddress> {
+    unsafe { exec.as_mut().unwrap().pop_return_address() }
 }
 
 /// Allocate a user function
@@ -729,11 +880,14 @@ unsafe extern "C" fn make_user(
     env: *const *const (),
     num_envs: u32,
     debug_info: *const ProcDebugInfo,
+    exec: *mut Execution,
 ) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     unsafe {
         // Collect the environment:
-        let proc = Procedure(ProcedureInner::new_rooted(
-            (0..num_envs).map(|i| Value::from_raw_inc_rc(env.add(i as usize).read())),
+        let proc = Procedure(ProcedureInner::new(
+            scope,
+            (0..num_envs).map(|i| Value::from_raw(env.add(i as usize).read())),
             FuncPtr::User(UserPtr(fn_ptr)),
             false,
             debug_info.as_ref(),
@@ -743,55 +897,53 @@ unsafe extern "C" fn make_user(
     }
 }
 
-/// Path in a value into the env array for a procedure post-allocation. This
-/// isn't normally possible without Mutices, but procedures are allocated rooted
-/// and are unrooted after.
+/// Patch a value into a procedure's env array after allocation, before the
+/// next safepoint.
 #[runtime_fn]
 unsafe extern "C" fn patch_env_slot(proc: *const (), slot_idx: u32, value: *const ()) {
     unsafe {
-        let proc_gc = ManuallyDrop::new(Gc::from_raw(
-            proc.map_addr(|raw| raw & !TAG) as *mut ProcedureInner
+        let proc_ptr = proc.map_addr(|raw| raw & !TAG) as *mut ProcedureInner;
+        let slot = proc_ptr
+            .byte_add(ProcedureInner::env_offset())
+            .cast::<Value>()
+            .add(slot_idx as usize);
+        debug_assert!(!needs_barrier(
+            HeapObject::from_data(NonNull::new_unchecked(proc_ptr)),
+            NonNull::new_unchecked(slot).cast()
         ));
-        (&mut *Gc::as_ptr(&proc_gc))
-            .env_ptr_mut()
-            .add(slot_idx as usize)
-            .write(Value::from_raw_inc_rc(value));
-    }
-}
-
-/// Unroot a procedure, giving up mutable access
-#[runtime_fn]
-unsafe extern "C" fn unroot_proc(proc: *const ()) {
-    unsafe {
-        let proc_gc = ManuallyDrop::new(Gc::from_raw(
-            proc.map_addr(|raw| raw & !TAG) as *mut ProcedureInner
-        ));
-        Gc::unroot(&proc_gc);
+        slot.write(Value::from_raw(value));
     }
 }
 
 /// Return an error in the case that a value is undefined
 #[runtime_fn]
-unsafe extern "C" fn error_unbound_variable(symbol: u32) -> *const () {
+unsafe extern "C" fn error_unbound_variable<'gc>(
+    symbol: u32,
+    exec: *mut Execution<'gc>,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     let sym = Symbol(symbol);
     let condition = Exception::error(format!("undefined variable {sym}"));
-    Value::into_raw(Value::from(condition))
+    Value::into_raw(Value::new(scope, condition))
 }
 
 #[runtime_fn]
-unsafe extern "C" fn i64_to_number(value: i64) -> *const () {
-    Value::into_raw(Value::from(num::Number::from(value)))
+unsafe extern "C" fn i64_to_number<'gc>(value: i64, exec: *mut Execution<'gc>) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
+    Value::into_raw(Value::new(scope, num::Number::from(value)))
 }
 
 #[runtime_fn]
-unsafe extern "C" fn i128_to_number(lo: i64, hi: i64) -> *const () {
+unsafe extern "C" fn i128_to_number<'gc>(lo: i64, hi: i64, exec: *mut Execution<'gc>) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     let value = ((hi as i128) << 64) | ((lo as u64) as i128);
-    Value::into_raw(Value::from(num::Number::from(value)))
+    Value::into_raw(Value::new(scope, num::Number::from(value)))
 }
 
 #[runtime_fn]
-unsafe extern "C" fn f64_to_number(value: f64) -> *const () {
-    Value::into_raw(Value::from(num::Number::from(value)))
+unsafe extern "C" fn f64_to_number<'gc>(value: f64, exec: *mut Execution<'gc>) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
+    Value::into_raw(Value::new(scope, num::Number::from(value)))
 }
 
 #[inline(always)]
@@ -805,10 +957,10 @@ unsafe fn val_to_flo(raw: *const ()) -> Option<f64> {
         let fixed = (tagged as i64) >> FIXNUM_SHIFT;
         (fixed.unsigned_abs() <= 1 << 53).then_some(fixed as f64)
     } else if tagged & TAG == Tag::Number as usize
-        && let NumberInner::Simple(SimpleNumber::Flonum(flo)) =
-            unsafe { &*((tagged & !TAG) as *const NumberInner) }
+        && let NumberRef::Float(flo) =
+            unsafe { NumberObject::read(raw.map_addr(|a| a & !TAG) as *const NumberObject) }
     {
-        Some(*flo)
+        Some(flo)
     } else {
         None
     }
@@ -829,24 +981,30 @@ unsafe fn args_to_flos(vals: *const *const (), num_vals: u32) -> Option<(f64, f6
 }
 
 #[inline(always)]
-fn flo_to_val(flo: f64) -> *const () {
-    Value::into_raw(Value::from(Number::from(flo)))
+fn flo_to_val(scope: &GcScope<'_>, flo: f64) -> *const () {
+    Value::into_raw(Value::new(scope, flo))
 }
 
 #[runtime_fn]
-unsafe extern "C" fn add(vals: *const *const (), num_vals: u32, error: *mut Value) -> *const () {
+unsafe extern "C" fn add<'gc>(
+    vals: *const *const (),
+    num_vals: u32,
+    error: *mut Value<'gc>,
+    exec: *mut Execution<'gc>,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     unsafe {
         if let Some((x, y)) = args_to_flos(vals, num_vals) {
-            return flo_to_val(x + y);
+            return flo_to_val(scope, x + y);
         }
         let vals: Vec<_> = (0..num_vals)
             // Can't easily wrap these in a ManuallyDrop, so we dec the rc.
-            .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
+            .map(|i| Value::from_raw(vals.add(i as usize).read()))
             .collect();
         match num::add_prim(vals) {
-            Ok(num) => Value::into_raw(Value::from(num)),
+            Ok(num) => Value::into_raw(Value::new(scope, num)),
             Err(condition) => {
-                error.write(condition.into());
+                error.write(Value::new(scope, condition));
                 Value::into_raw(Value::undefined())
             }
         }
@@ -854,18 +1012,24 @@ unsafe extern "C" fn add(vals: *const *const (), num_vals: u32, error: *mut Valu
 }
 
 #[runtime_fn]
-unsafe extern "C" fn sub(vals: *const *const (), num_vals: u32, error: *mut Value) -> *const () {
+unsafe extern "C" fn sub<'gc>(
+    vals: *const *const (),
+    num_vals: u32,
+    error: *mut Value<'gc>,
+    exec: *mut Execution<'gc>,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     unsafe {
         if let Some((x, y)) = args_to_flos(vals, num_vals) {
-            return flo_to_val(x - y);
+            return flo_to_val(scope, x - y);
         }
         let vals: Vec<_> = (0..num_vals)
-            .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
+            .map(|i| Value::from_raw(vals.add(i as usize).read()))
             .collect();
         match num::sub_prim(&vals[0], vals[1..].iter().cloned()) {
-            Ok(num) => Value::into_raw(Value::from(num)),
+            Ok(num) => Value::into_raw(Value::new(scope, num)),
             Err(condition) => {
-                error.write(condition.into());
+                error.write(Value::new(scope, condition));
                 Value::into_raw(Value::undefined())
             }
         }
@@ -873,18 +1037,24 @@ unsafe extern "C" fn sub(vals: *const *const (), num_vals: u32, error: *mut Valu
 }
 
 #[runtime_fn]
-unsafe extern "C" fn mul(vals: *const *const (), num_vals: u32, error: *mut Value) -> *const () {
+unsafe extern "C" fn mul<'gc>(
+    vals: *const *const (),
+    num_vals: u32,
+    error: *mut Value<'gc>,
+    exec: *mut Execution<'gc>,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     unsafe {
         if let Some((x, y)) = args_to_flos(vals, num_vals) {
-            return flo_to_val(x * y);
+            return flo_to_val(scope, x * y);
         }
         let vals: Vec<_> = (0..num_vals)
-            .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
+            .map(|i| Value::from_raw(vals.add(i as usize).read()))
             .collect();
         match num::mul_prim(vals) {
-            Ok(num) => Value::into_raw(Value::from(num)),
+            Ok(num) => Value::into_raw(Value::new(scope, num)),
             Err(condition) => {
-                error.write(condition.into());
+                error.write(Value::new(scope, condition));
                 Value::into_raw(Value::undefined())
             }
         }
@@ -892,20 +1062,26 @@ unsafe extern "C" fn mul(vals: *const *const (), num_vals: u32, error: *mut Valu
 }
 
 #[runtime_fn]
-unsafe extern "C" fn div(vals: *const *const (), num_vals: u32, error: *mut Value) -> *const () {
+unsafe extern "C" fn div<'gc>(
+    vals: *const *const (),
+    num_vals: u32,
+    error: *mut Value<'gc>,
+    exec: *mut Execution<'gc>,
+) -> *const () {
+    let scope = unsafe { &scope_of(exec) };
     unsafe {
         if let Some((x, y)) = args_to_flos(vals, num_vals)
             && vals.add(1).read() as usize != 1
         {
-            return flo_to_val(x / y);
+            return flo_to_val(scope, x / y);
         }
         let vals: Vec<_> = (0..num_vals)
-            .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
+            .map(|i| Value::from_raw(vals.add(i as usize).read()))
             .collect();
         match num::div_prim(&vals[0], vals[1..].iter().cloned()) {
-            Ok(num) => Value::into_raw(Value::from(num)),
+            Ok(num) => Value::into_raw(Value::new(scope, num)),
             Err(condition) => {
-                error.write(condition.into());
+                error.write(Value::new(scope, condition));
                 Value::into_raw(Value::undefined())
             }
         }
@@ -915,23 +1091,25 @@ unsafe extern "C" fn div(vals: *const *const (), num_vals: u32, error: *mut Valu
 macro_rules! define_comparison_fn {
     ( $name:ident, $prim:ident, $fast:expr ) => {
         #[runtime_fn]
-        unsafe extern "C" fn $name(
+        unsafe extern "C" fn $name<'gc>(
             vals: *const *const (),
             num_vals: u32,
-            error: *mut Value,
+            error: *mut Value<'gc>,
+            exec: *mut Execution<'gc>,
         ) -> *const () {
+            let scope = unsafe { &scope_of(exec) };
             unsafe {
                 if let Some((x, y)) = args_to_flos(vals, num_vals) {
                     let fast: fn(f64, f64) -> bool = $fast;
-                    return Value::into_raw(Value::from(fast(x, y)));
+                    return Value::into_raw(Value::immediate_from(fast(x, y)));
                 }
                 let vals: Vec<_> = (0..num_vals)
-                    .map(|i| Value::from_raw_inc_rc(vals.add(i as usize).read()))
+                    .map(|i| Value::from_raw(vals.add(i as usize).read()))
                     .collect();
                 match num::$prim(vals) {
-                    Ok(res) => Value::into_raw(Value::from(res)),
+                    Ok(res) => Value::into_raw(Value::immediate_from(res)),
                     Err(condition) => {
-                        error.write(condition.into());
+                        error.write(Value::new(scope, condition));
                         Value::into_raw(Value::undefined())
                     }
                 }
@@ -945,3 +1123,42 @@ define_comparison_fn!(greater, greater_prim, |x, y| x > y);
 define_comparison_fn!(greater_equal, greater_equal_prim, |x, y| x >= y);
 define_comparison_fn!(lesser, lesser_prim, |x, y| x < y);
 define_comparison_fn!(lesser_equal, lesser_equal_prim, |x, y| x <= y);
+
+#[cfg(all(test, not(feature = "async")))]
+mod test {
+    use crate::runtime::Runtime;
+    use std::{
+        sync::mpsc::channel,
+        thread::{sleep, spawn},
+        time::Duration,
+    };
+
+    use scheme_rs_gc::stop_the_world;
+
+    use crate::{ast::ImportPolicy, env::TopLevelEnvironment};
+
+    #[test]
+    fn a_stop_during_a_compilation_ends() {
+        let (done_tx, done) = channel();
+        spawn(move || {
+            let env = TopLevelEnvironment::new_repl();
+            let mut m = Runtime::handle().mutator();
+            env.import(&mut m, "(rnrs)").unwrap();
+            let evaluation = spawn(move || {
+                for _ in 0..50 {
+                    env.eval(&mut m, ImportPolicy::Allow, "(map list '(1 2))")
+                        .unwrap();
+                }
+            });
+            while !evaluation.is_finished() {
+                drop(stop_the_world());
+                sleep(Duration::from_millis(1));
+            }
+            done_tx.send(evaluation.join().is_ok()).unwrap();
+        });
+        let evaluated = done
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the compile thread waits for a stop that waits for its sender");
+        assert!(evaluated);
+    }
+}

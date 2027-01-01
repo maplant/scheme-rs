@@ -1,57 +1,70 @@
 //! Scheme pairs and lists.
 
-use std::{marker::PhantomData, mem::ManuallyDrop, num::NonZeroUsize, ptr::NonNull};
+use std::{
+    marker::PhantomData,
+    mem::{ManuallyDrop, offset_of},
+    num::NonZeroUsize,
+    ptr::NonNull,
+};
 
 use hashbrown::HashSet;
-use parking_lot::RwLock;
-use scheme_rs_gc::legacy::HeapObject;
+use scheme_rs_gc::HeapObject;
 
 use crate::{
     exceptions::Exception,
-    gc::{Gc, Trace},
-    proc::{Application, Args, ContBarrier, Procedure},
+    gc::{Gc, GcScope, Trace, ValueSlot},
+    proc::{Application, Args, Execution, Procedure},
     registry::define,
     value::{UnpackedValue, Value, ValueType},
 };
 
 #[derive(Trace)]
-#[repr(align(16))]
-pub(crate) struct PairInner {
+#[repr(C, align(16))]
+pub(crate) struct PairInner<'gc> {
     /// The head of the pair
-    pub(crate) car: RwLock<Value>,
+    pub(crate) car: ValueSlot<'gc>,
     /// The tail of the pair
-    pub(crate) cdr: RwLock<Value>,
+    pub(crate) cdr: ValueSlot<'gc>,
 }
+
+pub(crate) const PAIR_CAR_OFFSET: usize = offset_of!(PairInner<'static>, car);
+pub(crate) const PAIR_CDR_OFFSET: usize = offset_of!(PairInner<'static>, cdr);
+
+const _: () = assert!(size_of::<PairInner<'_>>() == 16);
+const _: () = assert!(PAIR_CAR_OFFSET == 0 && PAIR_CDR_OFFSET == 8);
 
 /// A pair of Scheme [Values](Value). Has a head (the [car](Pair::car())) and a
 /// tail (the [cdr](Pair::cdr())).
-pub struct Pair {
+pub struct Pair<'gc> {
     /// The car and cdr of the pair. The mutability is stored in the lowest bit
     /// of the pointer
-    pub(crate) inner: NonNull<PairInner>,
+    pub(crate) inner: NonNull<PairInner<'gc>>,
 }
 
-impl Pair {
+impl<'gc> PairInner<'gc> {
+    fn alloc(scope: &GcScope<'gc>, car: Value<'gc>, cdr: Value<'gc>) -> NonNull<Self> {
+        let inner = unsafe {
+            Self {
+                car: ValueSlot::new(car),
+                cdr: ValueSlot::new(cdr),
+            }
+        };
+        NonNull::new(Gc::into_raw(Gc::new(scope, inner))).unwrap()
+    }
+}
+
+impl<'gc> Pair<'gc> {
     /// Construct a new mutable Pair from a car and cdr
-    pub fn mutable(car: Value, cdr: Value) -> Self {
+    pub fn mutable(scope: &GcScope<'gc>, car: Value<'gc>, cdr: Value<'gc>) -> Self {
         Self {
-            inner: NonNull::new(Gc::into_raw(Gc::new(PairInner {
-                car: RwLock::new(car),
-                cdr: RwLock::new(cdr),
-            })))
-            .unwrap()
-            .map_addr(|addr| addr | 1),
+            inner: PairInner::alloc(scope, car, cdr).map_addr(|addr| addr | 1),
         }
     }
 
     /// Construct a new immutable Pair from a car and cdr
-    pub fn immutable(car: Value, cdr: Value) -> Self {
+    pub fn immutable(scope: &GcScope<'gc>, car: Value<'gc>, cdr: Value<'gc>) -> Self {
         Self {
-            inner: NonNull::new(Gc::into_raw(Gc::new(PairInner {
-                car: RwLock::new(car),
-                cdr: RwLock::new(cdr),
-            })))
-            .unwrap(),
+            inner: PairInner::alloc(scope, car, cdr),
         }
     }
 
@@ -60,7 +73,7 @@ impl Pair {
     }
 
     #[inline]
-    fn inner_and_mutability(&self) -> (ManuallyDrop<Gc<PairInner>>, bool) {
+    fn inner_and_mutability(&self) -> (ManuallyDrop<Gc<'gc, PairInner<'gc>>>, bool) {
         let mutable = self.inner.as_ptr() as usize & 1 == 1;
         let inner = ManuallyDrop::new(unsafe {
             Gc::from_raw(
@@ -73,40 +86,32 @@ impl Pair {
     }
 
     /// Extract the car (aka the head) from the Pair.
-    pub fn car(&self) -> Value {
-        let (inner, mutable) = self.inner_and_mutability();
-        if mutable {
-            inner.car.read().clone()
-        } else {
-            unsafe { (*inner.car.data_ptr()).clone() }
-        }
+    pub fn car(&self) -> Value<'gc> {
+        let (inner, _) = self.inner_and_mutability();
+        inner.car.get()
     }
 
     /// Alias for [`car`](Pair::car())
-    pub fn head(&self) -> Value {
+    pub fn head(&self) -> Value<'gc> {
         self.car()
     }
 
     /// Extract the cdr (aka the tail) from the Pair.
-    pub fn cdr(&self) -> Value {
-        let (inner, mutable) = self.inner_and_mutability();
-        if mutable {
-            inner.cdr.read().clone()
-        } else {
-            unsafe { (*inner.cdr.data_ptr()).clone() }
-        }
+    pub fn cdr(&self) -> Value<'gc> {
+        let (inner, _) = self.inner_and_mutability();
+        inner.cdr.get()
     }
 
     /// Alias for [`cdr`](Pair::cdr())
-    pub fn tail(&self) -> Value {
+    pub fn tail(&self) -> Value<'gc> {
         self.cdr()
     }
 
     /// Set the car of the Pair. Returns an error if pair is immutable.
-    pub fn set_car(&self, new_car: Value) -> Result<(), Exception> {
+    pub fn set_car(&self, scope: &GcScope<'gc>, new_car: Value<'gc>) -> Result<(), Exception> {
         let (inner, mutable) = self.inner_and_mutability();
         if mutable {
-            *inner.car.write() = new_car;
+            inner.car.set(scope, inner.object(), new_car);
             Ok(())
         } else {
             Err(Exception::error("pair is not mutable"))
@@ -114,10 +119,10 @@ impl Pair {
     }
 
     /// Set the cdr of the Pair. Returns an error if pair is immutable.
-    pub fn set_cdr(&self, new_cdr: Value) -> Result<(), Exception> {
+    pub fn set_cdr(&self, scope: &GcScope<'gc>, new_cdr: Value<'gc>) -> Result<(), Exception> {
         let (inner, mutable) = self.inner_and_mutability();
         if mutable {
-            *inner.cdr.write() = new_cdr;
+            inner.cdr.set(scope, inner.object(), new_cdr);
             Ok(())
         } else {
             Err(Exception::error("pair is not mutable"))
@@ -125,7 +130,11 @@ impl Pair {
     }
 }
 
-unsafe impl Trace for Pair {
+unsafe impl<'gc> Trace for Pair<'gc> {
+    fn needs_finalize() -> bool {
+        false
+    }
+
     unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
         unsafe {
             visitor(HeapObject::from_data(
@@ -138,49 +147,34 @@ unsafe impl Trace for Pair {
     unsafe fn finalize(&mut self) {}
 }
 
-impl Clone for Pair {
+impl<'gc> Clone for Pair<'gc> {
     fn clone(&self) -> Self {
-        unsafe {
-            Gc::increment_reference_count(self.inner.as_ptr().map_addr(|addr| addr & !1));
-        }
         Self { inner: self.inner }
     }
 }
 
-impl Drop for Pair {
-    fn drop(&mut self) {
-        unsafe { drop(Gc::from_raw(self.inner.as_ptr().map_addr(|addr| addr & !1))) }
-    }
-}
-
-impl From<Pair> for (Value, Value) {
-    fn from(value: Pair) -> Self {
+impl<'gc> From<Pair<'gc>> for (Value<'gc>, Value<'gc>) {
+    fn from(value: Pair<'gc>) -> Self {
         (value.car(), value.cdr())
     }
 }
 
-pub struct PairRef<'a> {
-    pub(crate) inner: ManuallyDrop<Pair>,
-    pub(crate) phantom: PhantomData<&'a (Value, Value)>,
+pub struct PairRef<'gc, 'a> {
+    pub(crate) inner: ManuallyDrop<Pair<'gc>>,
+    pub(crate) phantom: PhantomData<&'a (Value<'gc>, Value<'gc>)>,
 }
 
-impl PairRef<'_> {
-    pub fn car(&self) -> Value {
-        let (inner, mutable) = self.inner.inner_and_mutability();
-        if mutable {
-            inner.car.read().clone()
-        } else {
-            unsafe { (*inner.car.data_ptr()).clone() }
-        }
+impl<'gc> PairRef<'gc, '_> {
+    pub fn car(&self) -> Value<'gc> {
+        // Temporary: see Pair::car.
+        let (inner, _) = self.inner.inner_and_mutability();
+        inner.car.get()
     }
 
-    pub fn cdr(&self) -> Value {
-        let (inner, mutable) = self.inner.inner_and_mutability();
-        if mutable {
-            inner.cdr.read().clone()
-        } else {
-            unsafe { (*inner.cdr.data_ptr()).clone() }
-        }
+    pub fn cdr(&self) -> Value<'gc> {
+        // Temporary: see Pair::cdr.
+        let (inner, _) = self.inner.inner_and_mutability();
+        inner.cdr.get()
     }
 }
 
@@ -193,17 +187,25 @@ impl PairRef<'_> {
 ///
 /// This is done by copying the list into a `Vec`, which can be a quite
 /// expensive operation, so only use this if you need all elements of the list.
-pub struct List {
-    head: Value,
-    items: Vec<Value>,
+pub struct List<'gc> {
+    head: Value<'gc>,
+    items: Vec<Value<'gc>>,
 }
 
-impl List {
-    pub fn as_slice(&self) -> &[Value] {
+impl<'gc> List<'gc> {
+    pub fn new(scope: &GcScope<'gc>, items: Vec<Value<'gc>>) -> Self {
+        let mut head = Value::null();
+        for item in items.iter().rev() {
+            head = Value::cons(scope, *item, head);
+        }
+        Self { head, items }
+    }
+
+    pub fn as_slice(&self) -> &[Value<'gc>] {
         self.items.as_slice()
     }
 
-    pub fn into_vec(self) -> Vec<Value> {
+    pub fn into_vec(self) -> Vec<Value<'gc>> {
         self.items
     }
 
@@ -216,28 +218,28 @@ impl List {
     }
 }
 
-impl IntoIterator for List {
-    type Item = Value;
-    type IntoIter = std::vec::IntoIter<Value>;
+impl<'gc> IntoIterator for List<'gc> {
+    type Item = Value<'gc>;
+    type IntoIter = std::vec::IntoIter<Value<'gc>>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.items.into_iter()
     }
 }
 
-impl From<List> for Value {
-    fn from(value: List) -> Self {
+impl<'gc> From<List<'gc>> for Value<'gc> {
+    fn from(value: List<'gc>) -> Self {
         value.head
     }
 }
 
-impl From<&Value> for Option<List> {
-    fn from(value: &Value) -> Self {
+impl<'gc> From<&Value<'gc>> for Option<List<'gc>> {
+    fn from(value: &Value<'gc>) -> Self {
         let mut seen = HashSet::new();
-        let mut cdr = value.clone();
+        let mut cdr = *value;
         let mut items = Vec::new();
         while !cdr.is_null() {
-            if !seen.insert(cdr.clone()) {
+            if !seen.insert(cdr) {
                 return None;
             }
             let (car, new_cdr) = cdr.cast()?;
@@ -245,64 +247,40 @@ impl From<&Value> for Option<List> {
             cdr = new_cdr;
         }
         Some(List {
-            head: value.clone(),
+            head: *value,
             items,
         })
     }
 }
 
-impl<V> FromIterator<V> for List
-where
-    V: Into<Value>,
-{
-    fn from_iter<T: IntoIterator<Item = V>>(iter: T) -> Self {
-        let items = iter.into_iter().map(Into::into).collect::<Vec<_>>();
-        let mut head = Value::null();
-        for item in items.iter().rev() {
-            head = Value::cons(item.clone(), head);
-        }
-        Self { head, items }
-    }
-}
-
-impl From<Vec<Value>> for List {
-    fn from(items: Vec<Value>) -> Self {
-        let mut head = Value::null();
-        for item in items.iter().rev() {
-            head = Value::cons(item.clone(), head);
-        }
-        Self { head, items }
-    }
-}
-
-impl TryFrom<&Value> for List {
+impl<'gc> TryFrom<&Value<'gc>> for List<'gc> {
     type Error = Exception;
 
-    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+    fn try_from(value: &Value<'gc>) -> Result<Self, Self::Error> {
         value
             .cast::<List>()
             .ok_or_else(|| Exception::error("value is not a proper list"))
     }
 }
 
-impl TryFrom<Value> for List {
+impl<'gc> TryFrom<Value<'gc>> for List<'gc> {
     type Error = Exception;
 
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
+    fn try_from(value: Value<'gc>) -> Result<Self, Self::Error> {
         (&value).try_into()
     }
 }
 
 /// An iterator over the elements of a scheme list, fetching each element with
 /// car/cdr. Iteration ends at the first non-pair value.
-pub struct ListIterator {
-    curr: Value,
+pub struct ListIterator<'gc> {
+    curr: Value<'gc>,
 }
 
-impl Iterator for ListIterator {
-    type Item = Value;
+impl<'gc> Iterator for ListIterator<'gc> {
+    type Item = Value<'gc>;
 
-    fn next(&mut self) -> Option<Value> {
+    fn next(&mut self) -> Option<Value<'gc>> {
         let pair = self.curr.cast::<Pair>()?;
         let car = pair.car();
         self.curr = pair.cdr();
@@ -311,31 +289,44 @@ impl Iterator for ListIterator {
 }
 
 /// Iterate over the elements of a scheme list without collecting them.
-pub fn iter(list: &Value) -> ListIterator {
-    ListIterator { curr: list.clone() }
+pub fn iter<'gc>(list: &Value<'gc>) -> ListIterator<'gc> {
+    ListIterator { curr: *list }
 }
 
 /// Split a list at index `at`, returning the first `at` elements as a newly
 /// allocated list along with the remainder. The remainder shares structure
 /// with the input list.
-pub fn split_list(list: Value, at: usize) -> Result<(Value, Value), Exception> {
+pub fn split_list<'gc>(
+    scope: &GcScope<'gc>,
+    list: Value<'gc>,
+    at: usize,
+) -> Result<(Value<'gc>, Value<'gc>), Exception> {
     if at == 0 {
         return Ok((Value::null(), list));
     }
     let pair: Pair = list.try_to()?;
-    let (prefix, tail) = split_list(pair.cdr(), at - 1)?;
-    Ok((Value::from(Pair::immutable(pair.car(), prefix)), tail))
+    let (prefix, tail) = split_list(scope, pair.cdr(), at - 1)?;
+    Ok((
+        Value::from(Pair::immutable(scope, pair.car(), prefix)),
+        tail,
+    ))
 }
 
 /// Convert a slice of values to a proper list
-pub fn slice_to_list(items: &[Value]) -> Value {
+pub fn slice_to_list<'gc>(scope: &GcScope<'gc>, items: &[Value<'gc>]) -> Value<'gc> {
     match items {
         [] => Value::null(),
-        [head, tail @ ..] => Value::from(Pair::immutable(head.clone(), slice_to_list(tail))),
+        [head, tail @ ..] => Value::from(Pair::immutable(scope, *head, slice_to_list(scope, tail))),
     }
 }
 
-pub fn list_to_vec(curr: &Value, out: &mut Vec<Value>) {
+pub fn value_slots_to_list<'gc>(scope: &GcScope<'gc>, values: &[ValueSlot<'gc>]) -> Value<'gc> {
+    values.iter().rev().fold(Value::null(), |tail, v| {
+        Value::from(Pair::immutable(scope, v.get(), tail))
+    })
+}
+
+pub fn list_to_vec<'gc>(curr: &Value<'gc>, out: &mut Vec<Value<'gc>>) {
     match &*curr.unpacked_ref() {
         UnpackedValue::Pair(pair) => {
             let (car, cdr) = pair.clone().into();
@@ -343,27 +334,27 @@ pub fn list_to_vec(curr: &Value, out: &mut Vec<Value>) {
             list_to_vec(&cdr, out);
         }
         UnpackedValue::Null => (),
-        _ => out.push(curr.clone()),
+        _ => out.push(*curr),
     }
 }
 
-pub fn list_to_vec_with_null(curr: &Value, out: &mut Vec<Value>) {
+pub fn list_to_vec_with_null<'gc>(curr: &Value<'gc>, out: &mut Vec<Value<'gc>>) {
     match &*curr.unpacked_ref() {
         UnpackedValue::Pair(pair) => {
             let (car, cdr) = pair.clone().into();
             out.push(car);
             list_to_vec_with_null(&cdr, out);
         }
-        _ => out.push(curr.clone()),
+        _ => out.push(*curr),
     }
 }
 
-pub fn is_list(curr: &Value, seen: &mut HashSet<Value>) -> bool {
+pub fn is_list<'gc>(curr: &Value<'gc>, seen: &mut HashSet<Value<'gc>>) -> bool {
     if curr.is_null() {
         return true;
     }
 
-    if !seen.insert(curr.clone()) {
+    if !seen.insert(*curr) {
         return false;
     }
 
@@ -380,41 +371,58 @@ pub fn list_pred(arg: Value) -> bool {
 }
 
 #[define(name = "list", lib = "(rnrs base builtins (6))")]
-pub fn list(#[rest_args] args: Value) -> Value {
+pub fn list<'gc>(scope: &GcScope<'gc>, #[rest_args] args: Value<'gc>) -> Value<'gc> {
     // Rebuild the rest args as a fresh mutable list:
-    fn rebuild(args: &Value) -> Value {
+    fn rebuild<'gc>(scope: &GcScope<'gc>, args: &Value<'gc>) -> Value<'gc> {
         match args.cast::<Pair>() {
-            Some(pair) => Value::from(Pair::mutable(pair.car(), rebuild(&pair.cdr()))),
+            Some(pair) => Value::from(Pair::mutable(
+                scope,
+                pair.car(),
+                rebuild(scope, &pair.cdr()),
+            )),
             None => Value::null(),
         }
     }
-    rebuild(&args)
+    rebuild(scope, &args)
 }
 
 #[define(name = "cons", lib = "(rnrs base builtins (6))")]
-pub fn cons(car: Value, cdr: Value, _: &mut ContBarrier) -> Pair {
-    Pair::mutable(car.clone(), cdr.clone())
+pub fn cons<'gc>(
+    scope: &GcScope<'gc>,
+    car: Value<'gc>,
+    cdr: Value<'gc>,
+    _: &mut Execution<'gc>,
+) -> Pair<'gc> {
+    Pair::mutable(scope, car, cdr)
 }
 
 #[define(name = "car", lib = "(rnrs base builtins (6))")]
-pub fn car(val: Pair, _: &mut ContBarrier) -> Value {
+pub fn car<'gc>(val: Pair<'gc>, _: &mut Execution<'gc>) -> Value<'gc> {
     val.car()
 }
 
 #[define(name = "cdr", lib = "(rnrs base builtins (6))")]
-pub fn cdr(val: Pair, _: &mut ContBarrier) -> Value {
+pub fn cdr<'gc>(val: Pair<'gc>, _: &mut Execution<'gc>) -> Value<'gc> {
     val.cdr()
 }
 
 #[define(name = "set-car!", lib = "(rnrs mutable-pairs (6))")]
-pub fn set_car(pair: Pair, val: Value) -> Result<(), Exception> {
-    pair.set_car(val.clone())?;
+pub fn set_car<'gc>(
+    scope: &GcScope<'gc>,
+    pair: Pair<'gc>,
+    val: Value<'gc>,
+) -> Result<(), Exception> {
+    pair.set_car(scope, val)?;
     Ok(())
 }
 
 #[define(name = "set-cdr!", lib = "(rnrs mutable-pairs (6))")]
-pub fn set_cdr(pair: Pair, val: Value) -> Result<(), Exception> {
-    pair.set_cdr(val.clone())?;
+pub fn set_cdr<'gc>(
+    scope: &GcScope<'gc>,
+    pair: Pair<'gc>,
+    val: Value<'gc>,
+) -> Result<(), Exception> {
+    pair.set_cdr(scope, val)?;
     Ok(())
 }
 
@@ -425,7 +433,7 @@ pub fn length_builtin(arg: Value) -> Result<usize, Exception> {
 
 pub fn length(arg: &Value) -> Result<usize, Exception> {
     let mut length = 0usize;
-    let mut arg = arg.clone();
+    let mut arg = *arg;
     loop {
         arg = {
             match &*arg.unpacked_ref() {
@@ -440,16 +448,20 @@ pub fn length(arg: &Value) -> Result<usize, Exception> {
 }
 
 #[define(name = "list->vector", lib = "(rnrs base builtins (6))")]
-pub fn list_to_vector(List { items, .. }: List) -> Value {
-    Value::from(items)
+pub fn list_to_vector<'gc>(scope: &GcScope<'gc>, List { items, .. }: List<'gc>) -> Value<'gc> {
+    Value::new(scope, items)
 }
 
 #[define(name = "list->string", lib = "(rnrs base builtins (6))")]
-pub fn list_to_string(List { items, .. }: List) -> Result<String, Exception> {
+pub fn list_to_string<'gc>(List { items, .. }: List<'gc>) -> Result<String, Exception> {
     items.into_iter().map(char::try_from).collect()
 }
 
-pub(crate) fn append(list: &Value, tail: Value) -> Result<Value, Exception> {
+pub(crate) fn append<'gc>(
+    scope: &GcScope<'gc>,
+    list: &Value<'gc>,
+    tail: Value<'gc>,
+) -> Result<Value<'gc>, Exception> {
     if list.is_null() {
         return Ok(tail);
     }
@@ -458,13 +470,13 @@ pub(crate) fn append(list: &Value, tail: Value) -> Result<Value, Exception> {
         return Err(Exception::error("append: argument must be a proper list"));
     };
 
-    let head = Pair::mutable(first.car(), Value::null());
+    let head = Pair::mutable(scope, first.car(), Value::null());
     let mut last = head.clone();
     let mut cursor = first.cdr();
 
     while let Some(pair) = cursor.cast::<Pair>() {
-        let new = Pair::mutable(pair.car(), Value::null());
-        last.set_cdr(Value::from(new.clone()))?;
+        let new = Pair::mutable(scope, pair.car(), Value::null());
+        last.set_cdr(scope, Value::from(new.clone()))?;
         last = new;
         cursor = pair.cdr();
     }
@@ -473,14 +485,20 @@ pub(crate) fn append(list: &Value, tail: Value) -> Result<Value, Exception> {
         return Err(Exception::error("append: argument must be a proper list"));
     }
 
-    last.set_cdr(tail)?;
+    last.set_cdr(scope, tail)?;
 
     Ok(Value::from(head))
 }
 
 #[define(name = "append", lib = "(rnrs base builtins (6))")]
-pub fn append_builtin(#[rest_args] lists: Value) -> Result<Value, Exception> {
-    fn append_lists(lists: &Value) -> Result<Value, Exception> {
+pub fn append_builtin<'gc>(
+    scope: &GcScope<'gc>,
+    #[rest_args] lists: Value<'gc>,
+) -> Result<Value<'gc>, Exception> {
+    fn append_lists<'gc>(
+        scope: &GcScope<'gc>,
+        lists: &Value<'gc>,
+    ) -> Result<Value<'gc>, Exception> {
         let Some(pair) = lists.cast::<Pair>() else {
             return Ok(Value::null());
         };
@@ -488,14 +506,17 @@ pub fn append_builtin(#[rest_args] lists: Value) -> Result<Value, Exception> {
         if cdr.is_null() {
             Ok(pair.car())
         } else {
-            append(&pair.car(), append_lists(&cdr)?)
+            append(scope, &pair.car(), append_lists(scope, &cdr)?)
         }
     }
 
-    append_lists(&lists)
+    append_lists(scope, &lists)
 }
 
-fn split_heads(inputs: &Value) -> Result<Option<(Value, Value)>, Exception> {
+fn split_heads<'gc>(
+    scope: &GcScope<'gc>,
+    inputs: &Value<'gc>,
+) -> Result<Option<(Value<'gc>, Value<'gc>)>, Exception> {
     let Some(inputs) = inputs.cast::<Pair>() else {
         return Ok(Some((Value::null(), Value::null())));
     };
@@ -505,93 +526,117 @@ fn split_heads(inputs: &Value) -> Result<Option<(Value, Value)>, Exception> {
         return Ok(None);
     }
     let (car, cdr) = input.try_to::<Pair>()?.into();
-    let Some((cars, cdrs)) = split_heads(&inputs.cdr())? else {
+    let Some((cars, cdrs)) = split_heads(scope, &inputs.cdr())? else {
         return Ok(None);
     };
     Ok(Some((
-        Value::from(Pair::immutable(car, cars)),
-        Value::from(Pair::immutable(cdr, cdrs)),
+        Value::from(Pair::immutable(scope, car, cars)),
+        Value::from(Pair::immutable(scope, cdr, cdrs)),
     )))
 }
 
 /// Append a mapper result to the output list, returning the updated head and
 /// tail. The list is built in order with mutable pairs; a null tail means the
 /// list is empty.
-fn push_map_output(head: Value, tail: Value, val: Value) -> (Value, Value) {
-    let new_tail = Value::from(Pair::mutable(val, Value::null()));
+fn push_map_output<'gc>(
+    scope: &GcScope<'gc>,
+    head: Value<'gc>,
+    tail: Value<'gc>,
+    val: Value<'gc>,
+) -> (Value<'gc>, Value<'gc>) {
+    let new_tail = Value::from(Pair::mutable(scope, val, Value::null()));
     if let Some(tail) = tail.cast::<Pair>() {
-        tail.set_cdr(new_tail.clone()).unwrap();
+        tail.set_cdr(scope, new_tail).unwrap();
         (head, new_tail)
     } else {
-        (new_tail.clone(), new_tail)
+        (new_tail, new_tail)
     }
 }
 
 #[define(name = "map", lib = "(rnrs base builtins (6))")]
-pub fn map(
-    mapper: Value,
-    list_1: Value,
-    #[rest_args] list_n: Value,
-    barrier: &mut ContBarrier,
-) -> Result<Application, Exception> {
-    let mapper_proc: Procedure = mapper.clone().try_into()?;
+pub fn map<'gc>(
+    mapper: Value<'gc>,
+    list_1: Value<'gc>,
+    #[rest_args] list_n: Value<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Result<Application<'gc>, Exception> {
+    let scope = &exec.scope();
+    let mapper_proc: Procedure = mapper.try_into()?;
 
     if list_n.is_null() {
         if list_1.type_of() == ValueType::Null {
-            return Ok(barrier.call_cont(Args::pack([Value::null()])));
+            return Ok(exec.call_cont([Value::null()]));
         }
         let (car, rest) = list_1.try_to::<Pair>()?.into();
-        barrier.push_cont([mapper, rest, Value::null(), Value::null()], map1_k);
-        return Ok(Application::new(mapper_proc, Args::pack([car])));
+        exec.push_cont([mapper, rest, Value::null(), Value::null()], map1_k);
+        return Ok(Application::new(mapper_proc, [car]));
     }
 
-    let inputs = Value::from(Pair::immutable(list_1, list_n));
-    let Some((args, next_inputs)) = split_heads(&inputs)? else {
-        return Ok(barrier.call_cont(Args::pack([Value::null()])));
+    let inputs = Value::from(Pair::immutable(scope, list_1, list_n));
+    let Some((args, next_inputs)) = split_heads(scope, &inputs)? else {
+        return Ok(exec.call_cont([Value::null()]));
     };
 
-    barrier.push_cont([mapper, next_inputs, Value::null(), Value::null()], mapn_k);
+    exec.push_cont([mapper, next_inputs, Value::null(), Value::null()], mapn_k);
     Ok(Application::new(mapper_proc, Args::from_list(args)))
 }
 
-fn map1_k(env: [Value; 4], mapped: Value, barrier: &mut ContBarrier) -> Application {
+fn map1_k<'gc>(
+    env: [Value<'gc>; 4],
+    mapped: Value<'gc>,
+    exec: &mut Execution<'gc>,
+    scope: &GcScope<'gc>,
+) -> Application<'gc> {
     let [mapper, input, head, tail] = env;
 
-    let (head, tail) = push_map_output(head, tail, mapped);
+    let (head, tail) = push_map_output(scope, head, tail, mapped);
 
     if input.type_of() == ValueType::Null {
-        return barrier.call_cont(Args::pack([head]));
+        return exec.call_cont([head]);
     }
     match input.try_to::<Pair>() {
         Ok(pair) => {
             let (car, rest) = pair.into();
             let mapper_proc = mapper.cast::<Procedure>().unwrap();
-            barrier.push_cont([mapper, rest, head, tail], map1_k);
-            Application::new(mapper_proc, Args::pack([car]))
+            exec.push_cont([mapper, rest, head, tail], map1_k);
+            Application::new(mapper_proc, [car])
         }
-        Err(err) => crate::exceptions::raise(err.into(), barrier),
+        Err(err) => crate::exceptions::raise(err, exec),
     }
 }
 
-fn mapn_k(env: [Value; 4], mapped: Value, barrier: &mut ContBarrier) -> Application {
+fn mapn_k<'gc>(
+    env: [Value<'gc>; 4],
+    mapped: Value<'gc>,
+    exec: &mut Execution<'gc>,
+    scope: &GcScope<'gc>,
+) -> Application<'gc> {
     let [mapper, inputs, head, tail] = env;
 
-    let (head, tail) = push_map_output(head, tail, mapped);
+    let (head, tail) = push_map_output(scope, head, tail, mapped);
 
-    match split_heads(&inputs) {
+    match split_heads(scope, &inputs) {
         Ok(Some((args, next_inputs))) => {
             let mapper_proc = mapper.cast::<Procedure>().unwrap();
-            barrier.push_cont([mapper, next_inputs, head, tail], mapn_k);
+            exec.push_cont([mapper, next_inputs, head, tail], mapn_k);
             Application::new(mapper_proc, Args::from_list(args))
         }
-        Ok(None) => barrier.call_cont(Args::pack([head])),
-        Err(err) => crate::exceptions::raise(err.into(), barrier),
+        Ok(None) => exec.call_cont([head]),
+        Err(err) => crate::exceptions::raise(err, exec),
     }
 }
 
 #[define(name = "zip", lib = "(rnrs base builtins (6))")]
-pub fn zip(list1: Value, #[rest_args] listn: Value) -> Result<Value, Exception> {
-    fn zip_one(list: &Value, output: &mut Option<Vec<Value>>) -> Result<(), Exception> {
+pub fn zip<'gc>(
+    scope: &GcScope<'gc>,
+    list1: Value<'gc>,
+    #[rest_args] listn: Value<'gc>,
+) -> Result<Value<'gc>, Exception> {
+    fn zip_one<'gc>(
+        scope: &GcScope<'gc>,
+        list: &Value<'gc>,
+        output: &mut Option<Vec<Value<'gc>>>,
+    ) -> Result<(), Exception> {
         let List { items, .. } = list.try_to()?;
         if let Some(output) = &output {
             if output.len() != items.len() {
@@ -603,27 +648,122 @@ pub fn zip(list1: Value, #[rest_args] listn: Value) -> Result<Value, Exception> 
 
         let output = output.as_mut().unwrap();
         for (i, item) in items.into_iter().enumerate() {
-            output[i] = Value::cons(item, output[i].clone());
+            output[i] = Value::cons(scope, item, output[i]);
         }
         Ok(())
     }
 
     // The lists are processed back to front:
-    fn zip_rev(lists: &Value, output: &mut Option<Vec<Value>>) -> Result<(), Exception> {
+    fn zip_rev<'gc>(
+        scope: &GcScope<'gc>,
+        lists: &Value<'gc>,
+        output: &mut Option<Vec<Value<'gc>>>,
+    ) -> Result<(), Exception> {
         let Some(pair) = lists.cast::<Pair>() else {
             return Ok(());
         };
-        zip_rev(&pair.cdr(), output)?;
-        zip_one(&pair.car(), output)
+        zip_rev(scope, &pair.cdr(), output)?;
+        zip_one(scope, &pair.car(), output)
     }
 
     let mut output: Option<Vec<Value>> = None;
-    zip_rev(&listn, &mut output)?;
-    zip_one(&list1, &mut output)?;
+    zip_rev(scope, &listn, &mut output)?;
+    zip_one(scope, &list1, &mut output)?;
 
     if let Some(output) = output {
-        Ok(slice_to_list(&output))
+        Ok(slice_to_list(scope, &output))
     } else {
         Ok(Value::null())
+    }
+}
+
+#[cfg(all(test, feature = "barrier_count", not(feature = "async")))]
+mod pair_tests {
+    use crate::{ast::ImportPolicy, env::TopLevelEnvironment, runtime::Runtime};
+    use scheme_rs_gc::barrier_count;
+
+    /// Runs `setup`, then counts the barriers while `code` runs.
+    fn barriers_during(setup: &str, code: &str) -> usize {
+        let m = &mut Runtime::handle().mutator();
+        let env = TopLevelEnvironment::new_repl();
+        env.eval(
+            m,
+            ImportPolicy::Allow,
+            "(import (rnrs) (rnrs mutable-pairs))",
+        )
+        .unwrap();
+        env.eval(m, ImportPolicy::Allow, setup).unwrap();
+        let before = barrier_count();
+        env.eval(m, ImportPolicy::Allow, code).unwrap();
+        barrier_count() - before
+    }
+
+    #[test]
+    pub fn set_car_triggers_barrier() {
+        let setup = "(define x (cons 1 '(2)))";
+        let code = "(set-car! x 2)";
+        assert_eq!(barriers_during(setup, code), 1);
+    }
+
+    #[test]
+    pub fn set_cdr_triggers_barrier() {
+        let setup = "(define x (cons 1 '(2)))";
+        let code = "(set-cdr! x '(3))";
+        assert_eq!(barriers_during(setup, code), 1);
+    }
+}
+
+#[cfg(all(test, not(feature = "async")))]
+mod jit_pair_tests {
+    use super::Pair;
+    use crate::{env::TopLevelEnvironment, gc::Mutator, runtime::Runtime};
+
+    #[test]
+    fn jit_car_cdr_and_argn_edge_cases() {
+        let m = &mut Runtime::handle().mutator();
+        let env = TopLevelEnvironment::new_repl();
+        env.import(m, "(rnrs)").unwrap();
+
+        let eval = |m: &mut Mutator, code: &str| env.eval(m, false, code);
+
+        // Immutable quoted pair
+        let out = eval(m, "(equal? (list (car '(1 . 2)) (cdr '(1 . 2))) '(1 2))")
+            .unwrap()
+            .pop()
+            .unwrap();
+        m.enter(|scope| assert!(out.read(scope).is_true()));
+
+        // Mutated let binding (CPS reads the Cell before calling car/cdr)
+        let out = eval(
+            m,
+            "(let ((x (cons 1 2))) (set! x (cons 3 4)) (list (car x) (cdr x)))",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        m.enter(|scope| {
+            let p = out.read(scope).cast::<Pair>().unwrap();
+            assert_eq!(i64::try_from(p.car()).unwrap(), 3);
+            assert_eq!(
+                i64::try_from(p.cdr().cast::<Pair>().unwrap().car()).unwrap(),
+                4
+            );
+        });
+
+        // Type errors go through slow path
+        assert!(eval(m, "(car '())").is_err());
+        assert!(eval(m, "(cdr 42)").is_err());
+
+        // 6-required-arg procedure exercises argn prologue inline extraction
+        let out = eval(
+            m,
+            "((lambda (a b c d e f) (+ (* a 100000) (* b 10000) (* c 1000) (* d 100) (* e 10) f)) 1 2 3 4 5 6)",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        m.enter(|scope| assert_eq!(i64::try_from(out.read(scope)).unwrap(), 123456));
+        assert!(eval(m, "((lambda (a b c d e f) f) 1 2 3 4 5)").is_err());
+        assert!(eval(m, "((lambda (a b c d e f) f) 1 2 3 4 5 6 7)").is_err());
     }
 }

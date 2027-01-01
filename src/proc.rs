@@ -15,21 +15,24 @@
 //! passed to the `new` function:
 //!
 //! ```
-//! # use scheme_rs::{proc::{Procedure, BridgePtr, Application, ContBarrier, Args},
-//! # registry::define, value::Value, exceptions::Exception};
+//! # use scheme_rs::{proc::{Procedure, BridgePtr, Application, Execution, Args},
+//! # registry::define, runtime::Runtime, value::Value, exceptions::Exception};
 //! #[define]
-//! fn closure(
-//!     #[env] captured: Value,
-//!     barrier: &mut ContBarrier,
-//! ) -> Result<Application, Exception> {
-//!     Ok(barrier.call_cont(Args::pack([captured])))
+//! fn closure<'gc>(
+//!     #[env] captured: Value<'gc>,
+//!     exec: &mut Execution<'gc>,
+//! ) -> Result<Application<'gc>, Exception> {
+//!     Ok(exec.call_cont([captured]))
 //! }
 //!
 //! # fn main() {
+//! # Runtime::handle().mutator().enter(|scope| {
 //! let closure = Procedure::new(
-//!     [ Value::from(3.1415) ],
+//!     scope,
+//!     [ Value::new(scope, 3.1415) ],
 //!     closure as BridgePtr,
 //! );
+//! # });
 //! # }
 //! ```
 //!
@@ -38,31 +41,37 @@
 //!
 //! ```
 //! # use scheme_rs::{
-//! #     proc::{Procedure, BridgePtr, Application, ContBarrier, Args},
+//! #     proc::{Procedure, BridgePtr, Application, Execution, Args},
 //! #     registry::define, value::{Value, Cell},
 //! #     exceptions::Exception,
 //! #     num::Number,
+//! #     gc::GcScope,
+//! #     runtime::Runtime,
 //! # };
 //! #[define]
-//! fn next_num(
-//!     #[env] cell: Cell,
-//!     barrier: &mut ContBarrier,
-//! ) -> Result<Application, Exception> {
+//! fn next_num<'gc>(
+//!     #[env] cell: Cell<'gc>,
+//!     exec: &mut Execution<'gc>,
+//!     scope: &GcScope<'gc>,
+//! ) -> Result<Application<'gc>, Exception> {
 //!     let curr: Number = cell.get().try_into()?;
 //!
 //!     // Increment the cell
-//!     cell.set(Value::from(curr.clone() + Number::from(1)));
+//!     cell.set(scope, Value::new(scope, curr.clone() + Number::from(1)));
 //!
 //!     // Return the previous value:
-//!     Ok(barrier.call_cont(Args::pack([Value::from(curr)])))
+//!     Ok(exec.call_cont([Value::new(scope, curr)]))
 //! }
 //!
 //! # fn main() {
+//! # Runtime::handle().mutator().enter(|scope| {
 //! let next_num = Procedure::new(
+//!     scope,
 //!     // Cells must be converted to values:
-//!     [ Cell::new(Value::from(3.1415)).into_value() ],
+//!     [ Cell::new(scope, Value::new(scope, 3.1415)).into_value() ],
 //!     next_num as BridgePtr,
 //! );
+//! # });
 //! # }
 //! ```
 //!
@@ -73,36 +82,36 @@
 //! [_continuations_](https://en.wikipedia.org/wiki/Continuation). This
 //! categorization is mostly transparent to the user.
 
+use crate::gc::{Mutator, RootedValue, root_values};
+#[cfg(feature = "async")]
+use crate::stack::SuspendedStack;
+
 use crate::{
     cps::PrimOp,
     env::Local,
     exceptions::{Exception, raise},
-    gc::{self, Gc, Trace},
+    gc::{Gc, GcScope, Rooted, RootedType, Trace, alloc_init, heap_array, heap_array_with_len},
     lists::{self, Pair, list_to_vec},
-    ports::{BufferMode, Port, Transcoder},
-    records::{Embeddable, Embedded},
+    ports::{BufferMode, Port, PortInner, Transcoder},
+    records::{Embeddable, Embedded, StaticEmbedded},
     registry::BridgeFnDebugInfo,
     runtime::Runtime,
     stack::{SealedStackRecord, StackRecord},
     symbols::Symbol,
     syntax::Span,
-    value::Value,
+    value::{IntoValue, Value},
 };
-use scheme_rs_gc::legacy::HeapObject;
-use scheme_rs_macros::{define, maybe_async, maybe_await};
+use scheme_rs_gc::{HeapArray, HeapObject, needs_barrier};
+use scheme_rs_macros::{define, runtime_fn};
 use std::{
     alloc::Layout,
-    any::Any,
-    collections::HashMap,
     fmt,
+    iter::once,
+    marker::PhantomData,
     mem::{self, MaybeUninit},
-    ops::DerefMut,
     ptr::NonNull,
     slice,
-    sync::{
-        LazyLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 /// An opaque pointer to the tail calling convention body of a JIT compiled
@@ -124,35 +133,79 @@ unsafe impl Send for UserPtr {}
 unsafe impl Sync for UserPtr {}
 
 /// A function pointer to a sync Rust bridge function.
-pub type BridgePtr = extern "C" fn(
-    proc: Procedure,
-    arg1: Value,
-    arg2: Value,
-    arg3: Value,
-    arg4: Value,
-    argn: Value,
-    barrier: &mut ContBarrier<'_>,
-) -> Application;
+///
+/// It is unsafe because a function with a `&mut Mutator` leaves the scope of `exec`.
+/// Only the trampoline may call it.
+pub type BridgePtr = for<'gc> unsafe extern "C" fn(
+    proc: Procedure<'gc>,
+    arg1: Value<'gc>,
+    arg2: Value<'gc>,
+    arg3: Value<'gc>,
+    arg4: Value<'gc>,
+    argn: Value<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Application<'gc>;
+
+/// Resume callback produced by an async bridge after awaiting outside a scope.
+#[cfg(feature = "async")]
+pub type AsyncResume = Box<dyn for<'gc> FnOnce(&mut Execution<'gc>) -> Application<'gc> + Send>;
+
+/// Wraps an async bridge result into an [`AsyncResume`].
+#[cfg(feature = "async")]
+pub fn async_resume<T>(res: T) -> AsyncResume
+where
+    T: for<'gc> IntoApplication<'gc> + Send + 'static,
+{
+    Box::new(move |exec| res.into_application(exec))
+}
+
+/// Async work returned by an async bridge to run outside a GC scope.
+#[cfg(feature = "async")]
+pub type AsyncPending =
+    Box<dyn for<'m> FnOnce(&'m mut Mutator) -> futures::future::BoxFuture<'m, AsyncResume> + Send>;
+
+/// Result of calling an [`AsyncBridgePtr`] from the async trampoline.
+#[cfg(feature = "async")]
+pub enum AsyncStep<'gc> {
+    /// Finished synchronously inside the scope (for example, an arity or type error).
+    Sync(Application<'gc>),
+    /// Suspends the execution, awaits outside the scope, then produces the next application.
+    Pending(AsyncPending),
+}
 
 /// A function pointer to an async Rust bridge function.
 #[cfg(feature = "async")]
-pub type AsyncBridgePtr = for<'a> fn(
-    proc: Procedure,
-    arg1: Value,
-    arg2: Value,
-    arg3: Value,
-    arg4: Value,
-    argn: Value,
-    barrier: &'a mut ContBarrier<'_>,
-) -> futures::future::BoxFuture<'a, Application>;
+pub type AsyncBridgePtr = for<'gc> fn(
+    proc: Procedure<'gc>,
+    arg1: Value<'gc>,
+    arg2: Value<'gc>,
+    arg3: Value<'gc>,
+    arg4: Value<'gc>,
+    argn: Value<'gc>,
+    exec: &mut Execution<'gc>,
+) -> AsyncStep<'gc>;
+
+/// Function pointer type of a `#[define]` bridge: [`BridgePtr`] in sync builds,
+/// [`AsyncBridgePtr`] in async builds.
+#[cfg(not(feature = "async"))]
+pub type MaybeAsyncBridgePtr = BridgePtr;
+
+/// Function pointer type of a `#[define]` bridge: [`BridgePtr`] in sync builds,
+/// [`AsyncBridgePtr`] in async builds.
+#[cfg(feature = "async")]
+pub type MaybeAsyncBridgePtr = AsyncBridgePtr;
 
 pub const MAX_DIRECT_ARGS: usize = 4;
 
+#[derive(Trace)]
 #[repr(transparent)]
-pub struct Args(pub [Value; MAX_DIRECT_ARGS + 1]);
+pub struct Args<'gc>(pub [Value<'gc>; MAX_DIRECT_ARGS + 1]);
 
-impl Args {
-    pub fn pack(args: impl IntoIterator<IntoIter: DoubleEndedIterator<Item = Value>>) -> Self {
+impl<'gc> Args<'gc> {
+    pub fn pack(
+        scope: &GcScope<'gc>,
+        args: impl IntoIterator<IntoIter: DoubleEndedIterator<Item = Value<'gc>>>,
+    ) -> Self {
         let mut slots = Self::empty();
         let mut args = args.into_iter();
         for slot in slots.0.iter_mut().take(MAX_DIRECT_ARGS) {
@@ -163,14 +216,14 @@ impl Args {
         }
         let mut argn = Value::null();
         while let Some(arg) = args.next_back() {
-            argn = Value::from(Pair::immutable(arg, argn));
+            argn = Value::from(Pair::immutable(scope, arg, argn));
         }
         slots.0[MAX_DIRECT_ARGS] = argn;
         slots
     }
 
-    pub fn from_slice(args: &[Value]) -> Self {
-        Self::pack(args.iter().cloned())
+    pub fn from_slice(scope: &GcScope<'gc>, args: &[Value<'gc>]) -> Self {
+        Self::pack(scope, args.iter().cloned())
     }
 
     pub fn empty() -> Self {
@@ -183,7 +236,7 @@ impl Args {
         ])
     }
 
-    pub fn from_list(mut list: Value) -> Self {
+    pub fn from_list(mut list: Value<'gc>) -> Self {
         let mut slots = Self::empty();
         for slot in slots.0.iter_mut().take(MAX_DIRECT_ARGS) {
             let Some(pair) = list.cast::<Pair>() else {
@@ -196,12 +249,12 @@ impl Args {
         slots
     }
 
-    pub fn into_list(self) -> Value {
+    pub fn into_list(self, scope: &GcScope<'gc>) -> Value<'gc> {
         let Self([arg1, arg2, arg3, arg4, argn]) = self;
-        cons_direct_args([arg1, arg2, arg3, arg4], argn)
+        cons_direct_args(scope, [arg1, arg2, arg3, arg4], argn)
     }
 
-    pub fn into_vec(self) -> Vec<Value> {
+    pub fn into_vec(self) -> Vec<Value<'gc>> {
         let Self([arg1, arg2, arg3, arg4, argn]) = self;
         let mut out = Vec::new();
         for arg in [arg1, arg2, arg3, arg4] {
@@ -232,26 +285,63 @@ impl Args {
 
 /// Cons the provided direct argument slots onto `tail`, skipping any that
 /// are undefined.
-fn cons_direct_args<const N: usize>(direct: [Value; N], tail: Value) -> Value {
+fn cons_direct_args<'gc, const N: usize>(
+    scope: &GcScope<'gc>,
+    direct: [Value<'gc>; N],
+    tail: Value<'gc>,
+) -> Value<'gc> {
     let mut list = tail;
     for arg in direct.into_iter().rev() {
         if !arg.is_undefined() {
-            list = Value::from(Pair::immutable(arg, list));
+            list = Value::from(Pair::immutable(scope, arg, list));
         }
     }
     list
 }
 
-impl Default for Args {
+impl<'gc> Default for Args<'gc> {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-pub type KnownFnPtr0 = extern "C" fn(error: &mut Value) -> Value;
-pub type KnownFnPtr1 = extern "C" fn(Value, error: &mut Value) -> Value;
-pub type KnownFnPtr2 = extern "C" fn(Value, Value, error: &mut Value) -> Value;
-pub type KnownFnPtr3 = extern "C" fn(Value, Value, Value, error: &mut Value) -> Value;
+/// Arguments that fit in the slots, so they need no list.
+impl<'gc, const N: usize> From<[Value<'gc>; N]> for Args<'gc> {
+    fn from(args: [Value<'gc>; N]) -> Self {
+        const {
+            assert!(
+                N <= MAX_DIRECT_ARGS,
+                "use `Args::pack` for more than 4 arguments"
+            );
+        }
+        let mut slots = Self::empty();
+        for (slot, arg) in slots.0.iter_mut().zip(args) {
+            *slot = arg;
+        }
+        slots
+    }
+}
+
+pub type KnownFnPtr0 =
+    for<'gc> extern "C" fn(error: &mut Value<'gc>, exec: &mut Execution<'gc>) -> Value<'gc>;
+pub type KnownFnPtr1 = for<'gc> extern "C" fn(
+    Value<'gc>,
+    error: &mut Value<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Value<'gc>;
+pub type KnownFnPtr2 = for<'gc> extern "C" fn(
+    Value<'gc>,
+    Value<'gc>,
+    error: &mut Value<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Value<'gc>;
+pub type KnownFnPtr3 = for<'gc> extern "C" fn(
+    Value<'gc>,
+    Value<'gc>,
+    Value<'gc>,
+    error: &mut Value<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Value<'gc>;
 
 #[derive(Copy, Clone, Debug)]
 pub enum KnownFunc {
@@ -265,28 +355,31 @@ pub enum KnownFunc {
 }
 
 impl KnownFunc {
-    fn apply(self, args: Args, barrier: &mut ContBarrier<'_>) -> Application {
+    fn apply<'gc>(self, args: Args<'gc>, exec: &mut Execution<'gc>) -> Application<'gc> {
         let expected = self.num_args();
         if args.0[..expected].iter().any(Value::is_undefined) || !args.0[expected].is_undefined() {
-            return raise(
-                Exception::wrong_num_of_args(expected, args.len()).into(),
-                barrier,
-            );
+            return raise(Exception::wrong_num_of_args(expected, args.len()), exec);
         }
         let Args([arg1, arg2, arg3, _, _]) = args;
         let mut error = Value::undefined();
         let res = match self {
-            Self::Known0x1(func) => func(&mut error),
-            Self::Known1x0(func) | Self::Known1x1(func) => func(arg1, &mut error),
-            Self::Known2x0(func) | Self::Known2x1(func) => func(arg1, arg2, &mut error),
-            Self::Known3x0(func) | Self::Known3x1(func) => func(arg1, arg2, arg3, &mut error),
+            Self::Known0x1(func) => func(&mut error, exec),
+            Self::Known1x0(func) | Self::Known1x1(func) => func(arg1, &mut error, exec),
+            Self::Known2x0(func) | Self::Known2x1(func) => func(arg1, arg2, &mut error, exec),
+            Self::Known3x0(func) | Self::Known3x1(func) => func(arg1, arg2, arg3, &mut error, exec),
         };
         if res.is_undefined() {
-            raise(error, barrier)
+            if let Some(app) = exec.slow_call.take() {
+                if !self.returns_value() {
+                    exec.push_cont([], no_values);
+                }
+                return app;
+            }
+            raise(error, exec)
         } else if self.returns_value() {
-            barrier.call_cont(Args::pack([res]))
+            exec.call_cont([res])
         } else {
-            barrier.call_cont(Args::empty())
+            exec.call_cont(Args::empty())
         }
     }
 
@@ -356,7 +449,7 @@ impl From<AsyncBridgePtr> for FuncPtr {
 }
 
 #[repr(C, align(16))]
-pub(crate) struct ProcedureInner {
+pub(crate) struct ProcedureInner<'gc> {
     /// Fuction pointer to the body of the procecure.
     pub(crate) func: FuncPtr,
     /// Whether or not this function is a variable transformer.
@@ -367,17 +460,18 @@ pub(crate) struct ProcedureInner {
     /// Number of environmental variables used by the procedure.
     pub(crate) num_envs: usize,
     /// Pointer to the first environmental variable.
-    pub(crate) env: [Value; 0],
+    pub(crate) env: [Value<'gc>; 0],
 }
 
-impl ProcedureInner {
-    /// Allocate a new rooted ProcedureInner.
-    pub(crate) fn new_rooted(
-        env: impl ExactSizeIterator<Item = Value>,
+impl<'gc> ProcedureInner<'gc> {
+    /// Allocate and publish a new `ProcedureInner`.
+    pub(crate) fn new(
+        scope: &GcScope<'gc>,
+        env: impl ExactSizeIterator<Item = Value<'gc>>,
         func: FuncPtr,
         is_variable_transformer: bool,
         debug_info: Option<&'static ProcDebugInfo>,
-    ) -> Gc<Self> {
+    ) -> Gc<'gc, Self> {
         let num_envs = env.len();
 
         let (layout, env_offset) =
@@ -389,51 +483,58 @@ impl ProcedureInner {
         let layout = layout.pad_to_align();
 
         let proc = unsafe {
-            let proc = HeapObject::alloc_layout(layout).cast::<Self>();
+            alloc_init(scope, layout, Gc::<Self>::VTABLE, |raw| {
+                let proc = raw.cast::<Self>();
 
-            proc.write(Self {
-                func,
-                is_variable_transformer,
-                debug_info,
-                num_envs,
-                env: [],
-            });
+                proc.write(Self {
+                    func,
+                    is_variable_transformer,
+                    debug_info,
+                    num_envs,
+                    env: [],
+                });
 
-            let env_ptr = proc.byte_add(env_offset).cast::<Value>().as_ptr();
+                let env_ptr = proc.byte_add(env_offset).cast::<Value>().as_ptr();
 
-            // Write the environment
-            let mut written = 0;
-            for (i, env) in env.enumerate().take(num_envs) {
-                env_ptr.add(i).write(env);
-                written += 1;
-            }
+                debug_assert!(
+                    num_envs == 0
+                        || !needs_barrier(
+                            HeapObject::from_data(proc),
+                            NonNull::new_unchecked(env_ptr).cast()
+                        )
+                );
+                let mut written = 0;
+                for (i, env) in env.enumerate().take(num_envs) {
+                    env_ptr.add(i).write(env);
+                    written += 1;
+                }
 
-            // Write undefineds if the iterator lied about its length and we
-            // came up short
-            while written < num_envs {
-                env_ptr.add(written).write(Value::undefined());
-                written += 1;
-            }
-
-            proc
+                // Write undefineds if the iterator lied about its length and we
+                // came up short
+                while written < num_envs {
+                    env_ptr.add(written).write(Value::undefined());
+                    written += 1;
+                }
+            })
+            .cast::<Self>()
         };
 
-        Gc { ptr: proc }
+        Gc::from_ptr(proc, PhantomData)
     }
 
-    pub(crate) fn env(&self) -> &[Value] {
+    pub(crate) fn env(&self) -> &[Value<'gc>] {
         unsafe { slice::from_raw_parts(self.env_ptr(), self.num_envs) }
     }
 
-    pub(crate) fn env_mut(&mut self) -> &mut [Value] {
+    pub(crate) fn env_mut(&mut self) -> &mut [Value<'gc>] {
         unsafe { slice::from_raw_parts_mut(self.env_ptr_mut(), self.num_envs) }
     }
 
-    pub(crate) fn env_ptr(&self) -> *const Value {
+    pub(crate) fn env_ptr(&self) -> *const Value<'gc> {
         &self.env as *const Value
     }
 
-    pub(crate) fn env_ptr_mut(&mut self) -> *mut Value {
+    pub(crate) fn env_ptr_mut(&mut self) -> *mut Value<'gc> {
         &mut self.env as *mut Value
     }
 
@@ -442,7 +543,11 @@ impl ProcedureInner {
     }
 }
 
-unsafe impl Trace for ProcedureInner {
+unsafe impl<'gc> Trace for ProcedureInner<'gc> {
+    fn needs_finalize() -> bool {
+        false
+    }
+
     unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
         for env in self.env() {
             unsafe {
@@ -461,55 +566,90 @@ unsafe impl Trace for ProcedureInner {
 }
 
 #[cfg(feature = "async")]
-async fn apply_async_bridge(
-    proc: Procedure,
+fn apply_async_bridge<'gc>(
+    proc: Procedure<'gc>,
     func: AsyncBridgePtr,
-    args: Args,
-    barrier: &mut ContBarrier<'_>,
-) -> Application {
+    args: Args<'gc>,
+    exec: &mut Execution<'gc>,
+) -> AsyncStep<'gc> {
     let Args([arg1, arg2, arg3, arg4, argn]) = args;
-    (func)(proc, arg1, arg2, arg3, arg4, argn, barrier).await
+    (func)(proc, arg1, arg2, arg3, arg4, argn, exec)
 }
 
-fn apply_bridge(
-    proc: Procedure,
+/// # Safety
+///
+/// As for [`Procedure::call`].
+unsafe fn apply_bridge<'gc>(
+    proc: Procedure<'gc>,
     func: BridgePtr,
-    args: Args,
-    barrier: &mut ContBarrier,
-) -> Application {
+    args: Args<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Application<'gc> {
     let Args([arg1, arg2, arg3, arg4, argn]) = args;
-    (func)(proc, arg1, arg2, arg3, arg4, argn, barrier)
+    unsafe { (func)(proc, arg1, arg2, arg3, arg4, argn, exec) }
 }
 
-impl Procedure {
+impl<'gc> Procedure<'gc> {
     /// Apply the arguments to the procedure, returning the next application.
-    #[maybe_async]
-    pub(crate) fn apply(self, args: Args, barrier: &mut ContBarrier<'_>) -> Application {
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::call`].
+    #[cfg(not(feature = "async"))]
+    pub(crate) unsafe fn apply(
+        self,
+        args: Args<'gc>,
+        exec: &mut Execution<'gc>,
+    ) -> Application<'gc> {
         match self.0.func {
-            FuncPtr::Bridge(sbridge) => apply_bridge(self, sbridge, args, barrier),
-            #[cfg(feature = "async")]
-            FuncPtr::AsyncBridge(abridge) => apply_async_bridge(self, abridge, args, barrier).await,
-            FuncPtr::User(addr) => Runtime::handle().enter_jit_user(addr, self, args, barrier),
-            FuncPtr::Known(known) => known.apply(args, barrier),
+            FuncPtr::Bridge(sbridge) => unsafe { apply_bridge(self, sbridge, args, exec) },
+            FuncPtr::User(addr) => unsafe {
+                Runtime::handle().enter_jit_user(addr, self, args, exec)
+            },
+            FuncPtr::Known(known) => known.apply(args, exec),
         }
     }
 
     #[cfg(feature = "async")]
     /// Attempt to call the function, and throw an error if is async
-    pub(crate) fn apply_sync(self, args: Args, barrier: &mut ContBarrier) -> Application {
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::call`].
+    pub(crate) unsafe fn apply_sync(
+        self,
+        args: Args<'gc>,
+        exec: &mut Execution<'gc>,
+    ) -> Application<'gc> {
         match self.0.func {
-            FuncPtr::Bridge(sbridge) => apply_bridge(self, sbridge, args, barrier),
+            FuncPtr::Bridge(sbridge) => unsafe { apply_bridge(self, sbridge, args, exec) },
             FuncPtr::AsyncBridge(_) => raise(
-                Exception::error("attempt to apply async function in a sync-only context").into(),
-                barrier,
+                Exception::error("attempt to apply async function in a sync-only context"),
+                exec,
             ),
-            FuncPtr::User(addr) => Runtime::handle().enter_jit_user(addr, self, args, barrier),
-            FuncPtr::Known(known) => known.apply(args, barrier),
+            FuncPtr::User(addr) => unsafe {
+                Runtime::handle().enter_jit_user(addr, self, args, exec)
+            },
+            FuncPtr::Known(known) => known.apply(args, exec),
+        }
+    }
+
+    #[cfg(feature = "async")]
+    unsafe fn apply_step(self, args: Args<'gc>, exec: &mut Execution<'gc>) -> AsyncStep<'gc> {
+        match self.0.func {
+            FuncPtr::Bridge(sbridge) => {
+                AsyncStep::Sync(unsafe { apply_bridge(self, sbridge, args, exec) })
+            }
+            FuncPtr::AsyncBridge(abridge) => apply_async_bridge(self, abridge, args, exec),
+            FuncPtr::User(addr) => {
+                AsyncStep::Sync(unsafe { Runtime::handle().enter_jit_user(addr, self, args, exec) })
+            }
+            FuncPtr::Known(known) => AsyncStep::Sync(known.apply(args, exec)),
         }
     }
 }
 
-impl fmt::Debug for ProcedureInner {
+impl<'gc> fmt::Debug for ProcedureInner<'gc> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Some(debug_info) = self.debug_info else {
             return write!(f, "(<lambda> . unknown)");
@@ -536,50 +676,125 @@ impl fmt::Debug for ProcedureInner {
 /// environmental variables used in its body.
 #[derive(Clone, Trace)]
 #[repr(transparent)]
-pub struct Procedure(pub(crate) Gc<ProcedureInner>);
+pub struct Procedure<'gc>(pub(crate) Gc<'gc, ProcedureInner<'gc>>);
 
-impl Procedure {
+impl RootedType for Procedure<'static> {
+    type Scoped<'gc> = Procedure<'gc>;
+}
+
+/// A procedure that Rust code keeps outside of a scope. See [`Call`].
+pub type RootedProcedure = Rooted<Procedure<'static>>;
+
+/// The way to call Scheme from Rust code that is outside of a scope.
+///
+/// ```
+/// # use scheme_rs::{
+/// #     exceptions::Exception, gc::{Mutator, RootedValue}, proc::{Call, RootedProcedure},
+/// #     registry::define, value::Value,
+/// # };
+/// #[define(name = "apply-and-inc", lib = "(example)")]
+/// fn apply_and_inc(
+///     m: &mut Mutator,
+///     f: RootedProcedure,
+///     x: RootedValue,
+/// ) -> Result<RootedValue, Exception> {
+///     let r = m.call(&f, &[x])?;
+///     m.enter(|scope| Ok(Value::new(scope, i64::try_from(r[0].read(scope))? + 1).root(scope)))
+/// }
+/// ```
+#[cfg(not(feature = "async"))]
+pub trait Call {
+    /// Applies the procedure in a new [`Execution`]. A pause can occur during the
+    /// call.
+    ///
+    /// # Panics
+    ///
+    /// If the thread is in a scope.
+    fn call(
+        &mut self,
+        proc: &RootedProcedure,
+        args: &[RootedValue],
+    ) -> Result<Vec<RootedValue>, Exception>;
+}
+
+#[cfg(feature = "async")]
+pub trait Call {
+    /// Applies the procedure in a new [`Execution`], suspending outside the GC
+    /// scope whenever an async bridge awaits.
+    fn call<'a>(
+        &'a mut self,
+        proc: &'a RootedProcedure,
+        args: &'a [RootedValue],
+    ) -> futures::future::BoxFuture<'a, Result<Vec<RootedValue>, Exception>>;
+}
+
+#[cfg(not(feature = "async"))]
+impl Call for Mutator {
+    fn call(
+        &mut self,
+        proc: &RootedProcedure,
+        args: &[RootedValue],
+    ) -> Result<Vec<RootedValue>, Exception> {
+        self.enter(|scope| {
+            let args = Args::pack(scope, args.iter().map(|arg| arg.read(scope)));
+            let app = Application::new(proc.read(scope), args);
+            let results = unsafe { app.eval(&mut Execution::new(scope)) }?;
+            Ok(root_values(scope, results))
+        })
+    }
+}
+
+#[cfg(feature = "async")]
+impl Call for Mutator {
+    fn call<'a>(
+        &'a mut self,
+        proc: &'a RootedProcedure,
+        args: &'a [RootedValue],
+    ) -> futures::future::BoxFuture<'a, Result<Vec<RootedValue>, Exception>> {
+        Box::pin(run_async(self, move |scope, _| {
+            let args = Args::pack(scope, args.iter().map(|arg| arg.read(scope)));
+            Application::new(proc.read(scope), args)
+        }))
+    }
+}
+
+impl<'gc> Procedure<'gc> {
     #[allow(private_bounds)]
     /// Creates a new procedure. `func` must be a [`BridgePtr`] or an
     /// `AsyncBridgePtr` if `async` is enabled.
     pub fn new(
-        env: impl IntoIterator<IntoIter: ExactSizeIterator, Item = Value>,
+        scope: &GcScope<'gc>,
+        env: impl IntoIterator<IntoIter: ExactSizeIterator, Item = Value<'gc>>,
         func: impl Into<FuncPtr>,
     ) -> Self {
-        Self::with_debug_info(env, func.into(), None)
+        Self::with_debug_info(scope, env, func.into(), None)
     }
 
     pub(crate) fn with_debug_info(
-        env: impl IntoIterator<IntoIter: ExactSizeIterator, Item = Value>,
+        scope: &GcScope<'gc>,
+        env: impl IntoIterator<IntoIter: ExactSizeIterator, Item = Value<'gc>>,
         func: FuncPtr,
         debug_info: Option<&'static ProcDebugInfo>,
     ) -> Self {
-        let proc_inner = ProcedureInner::new_rooted(env.into_iter(), func, false, debug_info);
-
-        unsafe {
-            gc::unroot(&proc_inner);
-        }
+        let proc_inner = ProcedureInner::new(scope, env.into_iter(), func, false, debug_info);
 
         Self(proc_inner)
     }
 
-    pub fn to_variable_transformer(&self) -> Self {
-        let proc_inner = ProcedureInner::new_rooted(
+    pub fn to_variable_transformer(&self, scope: &GcScope<'gc>) -> Self {
+        let proc_inner = ProcedureInner::new(
+            scope,
             self.env().iter().cloned(),
             self.0.func,
             true,
             self.0.debug_info,
         );
 
-        unsafe {
-            gc::unroot(&proc_inner);
-        }
-
         Self(proc_inner)
     }
 
     /// Borrow the environment slice of this procedure.
-    pub fn env(&self) -> &[Value] {
+    pub fn env(&self) -> &[Value<'gc>] {
         self.0.env()
     }
 
@@ -595,43 +810,55 @@ impl Procedure {
     #[allow(private_bounds)]
     pub fn call_with_cont<A, const N: usize>(
         &self,
-        args: Args,
-        env: [Value; N],
-        cont: impl IntoRustContinuation<A, N>,
-        barrier: &mut ContBarrier<'_>,
-    ) -> Application {
-        for env in env.into_iter() {
-            barrier.call_stack.push(env);
-        }
-        barrier.call_stack.push(Value::from(cont.into_rust_cont()));
+        args: impl Into<Args<'gc>>,
+        env: [Value<'gc>; N],
+        cont: impl IntoRustContinuation<'gc, A, N>,
+        exec: &mut Execution<'gc>,
+    ) -> Application<'gc> {
+        exec.push_cont(env, cont);
         Application::new(self.clone(), args)
     }
 
     /// Applies `args` to the procedure and returns the values it evaluates to.
-    #[maybe_async]
-    pub fn call(
+    /// [`Call::call`] is the safe way.
+    ///
+    /// # Safety
+    ///
+    /// A pause can occur during the call: no value of the scope that the calling
+    /// frames have is used after it, unless it is stashed or traced.
+    #[cfg(not(feature = "async"))]
+    pub unsafe fn call(
         &self,
-        args: &[Value],
-        barrier: &mut ContBarrier<'_>,
-    ) -> Result<Vec<Value>, Exception> {
-        maybe_await!(Application::new(self.clone(), Args::from_slice(args)).eval(barrier))
+        args: &[Value<'gc>],
+        exec: &mut Execution<'gc>,
+    ) -> Result<Vec<Value<'gc>>, Exception> {
+        let app = Application::new(self.clone(), Args::from_slice(&exec.scope, args));
+        unsafe { app.eval(exec) }
     }
 
+    /// # Safety
+    ///
+    /// As for [`Self::call`].
     #[cfg(feature = "async")]
-    pub fn call_sync(
+    pub unsafe fn call_sync(
         &self,
-        args: &[Value],
-        barrier: &mut ContBarrier<'_>,
-    ) -> Result<Vec<Value>, Exception> {
-        Application::new(self.clone(), Args::from_slice(args)).eval_sync(barrier)
+        args: &[Value<'gc>],
+        exec: &mut Execution<'gc>,
+    ) -> Result<Vec<Value<'gc>>, Exception> {
+        let app = Application::new(self.clone(), Args::from_slice(&exec.scope, args));
+        unsafe { app.eval_sync(exec) }
     }
 
     pub(crate) fn to_primop(&self) -> Option<PrimOp> {
         use crate::{
             lists::{append_builtin, car, cdr, cons, list},
             num::{add, div, equal, greater, greater_equal, lesser, lesser_equal, mul, sub},
-            proc::{BridgePtr, FuncPtr::Bridge},
-            value::{not, null_pred, pair_pred},
+            proc::{
+                BridgePtr,
+                FuncPtr::{Bridge, Known},
+                KnownFnPtr2, KnownFunc,
+            },
+            value::{eq, not, null_pred, pair_pred},
         };
         use std::ptr::fn_addr_eq;
 
@@ -655,19 +882,16 @@ impl Procedure {
             (pair_pred, PrimOp::IsPair),
         ];
 
-        let Bridge(ptr) = self.0.func else {
-            return None;
-        };
-
-        for (builtin, primop) in PRIMOP_TAB.iter().copied() {
-            // These function pointer comparisons are guaranteed to be meaningful since
-            // they are returned from a store.
-            if fn_addr_eq(ptr, builtin) {
-                return Some(primop);
+        match self.0.func {
+            Bridge(ptr) => PRIMOP_TAB
+                .iter()
+                .copied()
+                .find_map(|(builtin, primop)| fn_addr_eq(ptr, builtin).then_some(primop)),
+            Known(KnownFunc::Known2x1(ptr)) if fn_addr_eq(ptr, eq as KnownFnPtr2) => {
+                Some(PrimOp::Eq)
             }
+            _ => None,
         }
-
-        None
     }
 
     pub(crate) fn to_known(&self) -> Option<KnownFunc> {
@@ -678,72 +902,126 @@ impl Procedure {
     }
 }
 
-fn halt(_env: [Value; 0], args: Rest, _barrier: &mut ContBarrier) -> Application {
+fn no_values<'gc>(
+    _env: [Value<'gc>; 0],
+    _args: Rest<'gc>,
+    exec: &mut Execution<'gc>,
+    _scope: &GcScope<'gc>,
+) -> Application<'gc> {
+    exec.call_cont(Args::empty())
+}
+
+fn halt<'gc>(
+    _env: [Value<'gc>; 0],
+    args: Rest<'gc>,
+    _exec: &mut Execution<'gc>,
+    _scope: &GcScope<'gc>,
+) -> Application<'gc> {
     Application::halt_ok(Args::from_list(args.0))
 }
 
-impl fmt::Debug for Procedure {
+impl<'gc> fmt::Debug for Procedure<'gc> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
 
-impl PartialEq for Procedure {
-    fn eq(&self, rhs: &Procedure) -> bool {
+impl<'gc> PartialEq for Procedure<'gc> {
+    fn eq(&self, rhs: &Procedure<'gc>) -> bool {
         Gc::ptr_eq(&self.0, &rhs.0)
     }
 }
 
+#[derive(Trace)]
 #[repr(C, u8)]
-pub(crate) enum OpType {
-    ReturnAddr(ReturnAddress) = 0,
-    Proc(Procedure),
+pub(crate) enum OpType<'gc> {
+    ReturnAddr(#[trace(skip)] ReturnAddress) = 0,
+    Proc(Procedure<'gc>),
     HaltOk,
     HaltErr,
 }
 
 /// An application of a function to a given set of values.
+#[derive(Trace)]
 #[repr(C)]
-pub struct Application {
-    pub(crate) op: OpType,
-    pub(crate) args: Args,
+pub struct Application<'gc> {
+    pub(crate) op: OpType<'gc>,
+    pub(crate) args: Args<'gc>,
 }
 
-impl Application {
-    pub fn new(op: Procedure, args: Args) -> Self {
+impl<'gc> Application<'gc> {
+    pub fn new(op: Procedure<'gc>, args: impl Into<Args<'gc>>) -> Self {
         Self {
             op: OpType::Proc(op),
-            args,
+            args: args.into(),
         }
     }
 
-    pub fn halt_ok(args: Args) -> Self {
+    pub fn halt_ok(args: Args<'gc>) -> Self {
         Self {
             op: OpType::HaltOk,
             args,
         }
     }
 
-    pub fn halt_err(arg: Value) -> Self {
+    pub fn halt_err(arg: Value<'gc>) -> Self {
         Self {
             op: OpType::HaltErr,
-            args: Args::pack([arg]),
+            args: [arg].into(),
         }
     }
 
     /// Evaluate the application - and all subsequent application - until all that
     /// remains are values. This is the main trampoline of the evaluation engine.
-    #[maybe_async]
-    pub fn eval(mut self, barrier: &mut ContBarrier<'_>) -> Result<Vec<Value>, Exception> {
+    ///
+    /// # Safety
+    ///
+    /// As for [`Procedure::call`].
+    #[cfg(not(feature = "async"))]
+    pub(crate) unsafe fn eval(
+        mut self,
+        exec: &mut Execution<'gc>,
+    ) -> Result<Vec<Value<'gc>>, Exception> {
         loop {
+            unsafe { exec.scope.park(&Step(exec, &self)) };
             let Application { op, args } = self;
             self = match op {
-                OpType::Proc(proc) => maybe_await!(proc.apply(args, barrier)),
-                OpType::ReturnAddr(ret) => Runtime::handle().enter_jit_cont(ret, args, barrier),
+                OpType::Proc(proc) => unsafe { proc.apply(args, exec) },
+                OpType::ReturnAddr(ret) => unsafe {
+                    Runtime::handle().enter_jit_cont(ret, args, exec)
+                },
                 OpType::HaltOk => return Ok(args.into_vec()),
                 OpType::HaltErr => {
                     let Args([err, _, _, _, _]) = args;
-                    return Err(Exception(err));
+                    return Err(Exception::new(&exec.scope, err));
+                }
+            };
+        }
+    }
+
+    #[cfg(feature = "async")]
+    unsafe fn step_until_async(mut self, exec: &mut Execution<'gc>) -> StepOutcome {
+        loop {
+            unsafe { exec.scope.park(&Step(exec, &self)) };
+            let Application { op, args } = self;
+            self = match op {
+                OpType::Proc(proc) => match unsafe { proc.apply_step(args, exec) } {
+                    AsyncStep::Sync(app) => app,
+                    AsyncStep::Pending(pending) => {
+                        let scope = exec.scope();
+                        let saved = Value::new(&scope, exec.suspend()).root(&scope);
+                        return StepOutcome::Suspend { saved, pending };
+                    }
+                },
+                OpType::ReturnAddr(ret) => unsafe {
+                    Runtime::handle().enter_jit_cont(ret, args, exec)
+                },
+                OpType::HaltOk => {
+                    return StepOutcome::Done(Ok(root_values(&exec.scope, args.into_vec())));
+                }
+                OpType::HaltErr => {
+                    let Args([err, _, _, _, _]) = args;
+                    return StepOutcome::Done(Err(Exception::new(&exec.scope, err)));
                 }
             };
         }
@@ -751,96 +1029,207 @@ impl Application {
 
     #[cfg(feature = "async")]
     /// Just like [eval] but throws an error if we encounter an async function.
-    pub fn eval_sync(mut self, barrier: &mut ContBarrier) -> Result<Vec<Value>, Exception> {
+    ///
+    /// # Safety
+    ///
+    /// As for [`Procedure::call`].
+    pub(crate) unsafe fn eval_sync(
+        mut self,
+        exec: &mut Execution<'gc>,
+    ) -> Result<Vec<Value<'gc>>, Exception> {
         loop {
+            unsafe { exec.scope.park(&Step(exec, &self)) };
             let Application { op, args } = self;
             self = match op {
-                OpType::Proc(proc) => proc.apply_sync(args, barrier),
-                OpType::ReturnAddr(ret) => Runtime::handle().enter_jit_cont(ret, args, barrier),
+                OpType::Proc(proc) => unsafe { proc.apply_sync(args, exec) },
+                OpType::ReturnAddr(ret) => unsafe {
+                    Runtime::handle().enter_jit_cont(ret, args, exec)
+                },
                 OpType::HaltOk => return Ok(args.into_vec()),
                 OpType::HaltErr => {
                     let Args([err, _, _, _, _]) = args;
-                    return Err(Exception(err));
+                    return Err(Exception::new(&exec.scope, err));
                 }
             };
         }
     }
 }
 
-pub trait IntoApplication {
-    fn into_application(self, barrier: &mut ContBarrier) -> Application;
+#[cfg(feature = "async")]
+enum StepOutcome {
+    Done(Result<Vec<RootedValue>, Exception>),
+    Suspend {
+        saved: RootedValue,
+        pending: AsyncPending,
+    },
 }
 
-impl IntoApplication for Application {
-    fn into_application(self, _barrier: &mut ContBarrier) -> Application {
-        self
-    }
-}
-
-impl IntoApplication for () {
-    fn into_application(self, barrier: &mut ContBarrier) -> Application {
-        barrier.call_cont(Args::pack([]))
-    }
-}
-
-impl<A, B> IntoApplication for (A, B)
-where
-    Value: From<A>,
-    Value: From<B>,
-{
-    fn into_application(self, barrier: &mut ContBarrier) -> Application {
-        barrier.call_cont(Args::pack([Value::from(self.0), Value::from(self.1)]))
-    }
-}
-
-impl<A, B, C> IntoApplication for (A, B, C)
-where
-    Value: From<A>,
-    Value: From<B>,
-    Value: From<C>,
-{
-    fn into_application(self, barrier: &mut ContBarrier) -> Application {
-        barrier.call_cont(Args::pack([
-            Value::from(self.0),
-            Value::from(self.1),
-            Value::from(self.2),
-        ]))
-    }
-}
-
-impl<T, E> IntoApplication for Result<T, E>
-where
-    T: IntoApplication,
-    Value: From<E>,
-{
-    fn into_application(self, barrier: &mut ContBarrier) -> Application {
-        match self {
-            Ok(val) => val.into_application(barrier),
-            Err(err) => raise(err.into(), barrier),
+/// Runs Scheme code on `m`, leaving the GC scope only while an async bridge awaits.
+#[cfg(feature = "async")]
+pub(crate) async fn run_async(
+    m: &mut Mutator,
+    init: impl for<'gc> FnOnce(&GcScope<'gc>, &mut Execution<'gc>) -> Application<'gc>,
+) -> Result<Vec<RootedValue>, Exception> {
+    let mut outcome = m.enter(|scope| {
+        let mut exec = Execution::new(scope);
+        let app = init(scope, &mut exec);
+        unsafe { app.step_until_async(&mut exec) }
+    });
+    loop {
+        match outcome {
+            StepOutcome::Done(res) => return res,
+            StepOutcome::Suspend { saved, pending } => {
+                let resume = pending(m).await;
+                outcome = m.enter(|scope| {
+                    let suspended: Embedded<SuspendedExecution> =
+                        saved.read(scope).try_into().unwrap();
+                    let mut exec = Execution::resume(scope, suspended.as_ref());
+                    drop(saved);
+                    let app = resume(&mut exec);
+                    unsafe { app.step_until_async(&mut exec) }
+                });
+            }
         }
     }
 }
 
-impl<T> IntoApplication for T
+/// The values of a run between two steps of the trampoline.
+struct Step<'a, 'gc>(&'a Execution<'gc>, &'a Application<'gc>);
+
+unsafe impl Trace for Step<'_, '_> {
+    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
+        unsafe {
+            self.0.visit_children(visitor);
+            self.1.visit_children(visitor);
+        }
+    }
+
+    /// Never called: it is not in the heap.
+    unsafe fn finalize(&mut self) {}
+}
+
+/// The values of a run whose compiled code waits.
+pub(crate) struct Frame<'a, 'gc> {
+    pub(crate) exec: &'a Execution<'gc>,
+    /// The values of the frame of that code. It writes no values without `lxr`.
+    pub(crate) values: *const Value<'gc>,
+    pub(crate) num_values: u32,
+}
+
+unsafe impl Trace for Frame<'_, '_> {
+    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
+        unsafe {
+            self.exec.visit_children(visitor);
+            for i in 0..self.num_values as usize {
+                (*self.values.add(i)).visit_children(visitor);
+            }
+        }
+    }
+
+    /// Never called: it is not in the heap.
+    unsafe fn finalize(&mut self) {}
+}
+
+pub trait IntoApplication<'gc> {
+    fn into_application(self, exec: &mut Execution<'gc>) -> Application<'gc>;
+}
+
+impl<'gc> IntoApplication<'gc> for Application<'gc> {
+    fn into_application(self, _exec: &mut Execution<'gc>) -> Application<'gc> {
+        self
+    }
+}
+
+impl<'gc> IntoApplication<'gc> for () {
+    fn into_application(self, exec: &mut Execution<'gc>) -> Application<'gc> {
+        exec.call_cont([])
+    }
+}
+
+/// Each handle is a value, as in the result of [`Call::call`].
+impl<'gc> IntoApplication<'gc> for Vec<RootedValue> {
+    fn into_application(self, exec: &mut Execution<'gc>) -> Application<'gc> {
+        let scope = exec.scope();
+        let values = self.iter().map(|value| value.read(&scope));
+        exec.call_cont(Args::pack(&scope, values))
+    }
+}
+
+impl<'gc, A, B> IntoApplication<'gc> for (A, B)
 where
-    Value: From<T>,
+    A: IntoValue<'gc>,
+    B: IntoValue<'gc>,
 {
-    fn into_application(self, barrier: &mut ContBarrier) -> Application {
-        barrier.call_cont(Args::pack([Value::from(self)]))
+    fn into_application(self, exec: &mut Execution<'gc>) -> Application<'gc> {
+        let scope = &exec.scope();
+        exec.call_cont([Value::new(scope, self.0), Value::new(scope, self.1)])
+    }
+}
+
+impl<'gc, A, B, C> IntoApplication<'gc> for (A, B, C)
+where
+    A: IntoValue<'gc>,
+    B: IntoValue<'gc>,
+    C: IntoValue<'gc>,
+{
+    fn into_application(self, exec: &mut Execution<'gc>) -> Application<'gc> {
+        let scope = &exec.scope();
+        exec.call_cont([
+            Value::new(scope, self.0),
+            Value::new(scope, self.1),
+            Value::new(scope, self.2),
+        ])
+    }
+}
+
+impl<'gc, T, E> IntoApplication<'gc> for Result<T, E>
+where
+    T: IntoApplication<'gc>,
+    E: IntoValue<'gc>,
+{
+    fn into_application(self, exec: &mut Execution<'gc>) -> Application<'gc> {
+        match self {
+            Ok(val) => val.into_application(exec),
+            Err(err) => raise(err, exec),
+        }
+    }
+}
+
+impl<'gc, T> IntoApplication<'gc> for T
+where
+    T: IntoValue<'gc>,
+{
+    fn into_application(self, exec: &mut Execution<'gc>) -> Application<'gc> {
+        let scope = &exec.scope();
+        exec.call_cont([Value::new(scope, self)])
     }
 }
 
 /// A continuation derived from a Rust function
-#[derive(Copy, Clone, Trace, Embeddable)]
+///
+/// It is made in one scope and can be called in another: the function captures
+/// nothing (see `assert_non_capturing`), so it holds no value of the first
+/// scope, and its code is the same for each `'gc`.
+#[derive(Copy, Clone, Embeddable)]
 #[scheme(name = "%rust-continuation", sealed = true, opaque = true)]
-pub(crate) struct RustContinuation(#[trace(skip)] fn(Args, &mut ContBarrier<'_>) -> Application);
+pub(crate) struct RustContinuation<'gc>(fn(Args<'gc>, &mut Execution<'gc>) -> Application<'gc>);
 
-pub(crate) trait IntoRustContinuation<A, const N: usize> {
-    fn into_rust_cont(self) -> RustContinuation;
+unsafe impl Trace for RustContinuation<'_> {
+    fn needs_finalize() -> bool {
+        false
+    }
+
+    unsafe fn visit_children(&self, _visitor: &mut dyn FnMut(HeapObject)) {}
+
+    unsafe fn finalize(&mut self) {}
+}
+
+pub(crate) trait IntoRustContinuation<'gc, A, const N: usize> {
+    fn into_rust_cont(self) -> RustContinuation<'gc>;
 }
 
 /// Type to declare that a Rust continuation is variadic
-pub struct Rest(pub Value);
+pub struct Rest<'gc>(pub Value<'gc>);
 
 const fn assert_non_capturing<F>() {
     assert!(
@@ -849,40 +1238,45 @@ const fn assert_non_capturing<F>() {
     );
 }
 
-impl<F, R, const N: usize> IntoRustContinuation<(), N> for F
+impl<'gc, F, R, const N: usize> IntoRustContinuation<'gc, (), N> for F
 where
-    F: Fn([Value; N], &mut ContBarrier) -> R + Send + Sync + 'static,
-    R: IntoApplication + 'static,
+    F: Fn([Value<'gc>; N], &mut Execution<'gc>, &GcScope<'gc>) -> R + Send + Sync + 'static,
+    R: IntoApplication<'gc>,
 {
-    fn into_rust_cont(self) -> RustContinuation {
+    fn into_rust_cont(self) -> RustContinuation<'gc> {
         const {
             assert_non_capturing::<F>();
         }
 
-        RustContinuation(|args, barrier: &mut ContBarrier<'_>| {
-            let env = barrier.pop_env_n::<N>();
+        RustContinuation(|args, exec: &mut Execution<'gc>| {
+            let scope = &exec.scope();
+            let env = exec.pop_env_n::<N>();
             if !args.0[0].is_undefined() {
-                return raise(Exception::wrong_num_of_args(0, args.len()).into(), barrier);
+                return raise(Exception::wrong_num_of_args(0, args.len()), exec);
             }
-            (unsafe { mem::conjure_zst::<F>() })(env, barrier).into_application(barrier)
+            (unsafe { mem::conjure_zst::<F>() })(env, exec, scope).into_application(exec)
         })
     }
 }
 
-impl<F, R, const N: usize> IntoRustContinuation<(Rest,), N> for F
+impl<'gc, F, R, const N: usize> IntoRustContinuation<'gc, (Rest<'gc>,), N> for F
 where
-    F: Fn([Value; N], Rest, &mut ContBarrier) -> R + Send + Sync + 'static,
-    R: IntoApplication + 'static,
+    F: Fn([Value<'gc>; N], Rest<'gc>, &mut Execution<'gc>, &GcScope<'gc>) -> R
+        + Send
+        + Sync
+        + 'static,
+    R: IntoApplication<'gc>,
 {
-    fn into_rust_cont(self) -> RustContinuation {
+    fn into_rust_cont(self) -> RustContinuation<'gc> {
         const {
             assert_non_capturing::<F>();
         }
 
-        RustContinuation(|args, barrier: &mut ContBarrier<'_>| {
-            let env = barrier.pop_env_n::<N>();
-            (unsafe { mem::conjure_zst::<F>() })(env, Rest(args.into_list()), barrier)
-                .into_application(barrier)
+        RustContinuation(|args, exec: &mut Execution<'gc>| {
+            let scope = &exec.scope();
+            let env = exec.pop_env_n::<N>();
+            (unsafe { mem::conjure_zst::<F>() })(env, Rest(args.into_list(scope)), exec, scope)
+                .into_application(exec)
         })
     }
 }
@@ -898,7 +1292,7 @@ macro_rules! count {
 }
 
 macro_rules! direct_args {
-    ($args:ident, $barrier:ident; $( $t:ident )*) => {{
+    ($args:ident, $exec:ident; $( $t:ident )*) => {{
         let expected = count!($( $t, )*);
         let direct = expected.min(MAX_DIRECT_ARGS);
         let required_present = $args.0[..direct].iter().all(|arg| !arg.is_undefined());
@@ -911,8 +1305,8 @@ macro_rules! direct_args {
 
         if !required_present || !no_extra {
             return raise(
-                Exception::wrong_num_of_args(expected, $args.len()).into(),
-                $barrier,
+                Exception::wrong_num_of_args(expected, $args.len()),
+                $exec,
             );
         }
 
@@ -947,7 +1341,7 @@ macro_rules! direct_args {
 }
 
 macro_rules! direct_args_rest {
-    ($args:ident, $barrier:ident; $( $t:ident )*) => {{
+    ($args:ident, $exec:ident; $( $t:ident )*) => {{
         let expected = count!($( $t, )*);
         let direct = expected.min(MAX_DIRECT_ARGS);
 
@@ -957,35 +1351,35 @@ macro_rules! direct_args_rest {
 
         if !required_present {
             return raise(
-                Exception::wrong_num_of_args(expected, $args.len()).into(),
-                $barrier,
+                Exception::wrong_num_of_args(expected, $args.len()),
+                $exec,
             );
         }
 
-        direct_args_rest!(@extract $args; $( $t )*)
+        direct_args_rest!(@extract $args, $exec; $( $t )*)
     }};
 
-    (@extract $args:ident; $t1:ident) => {{
+    (@extract $args:ident, $exec:ident; $t1:ident) => {{
         let Args([arg1, arg2, arg3, arg4, argn]) = $args;
-        ([arg1], cons_direct_args([arg2, arg3, arg4], argn))
+        ([arg1], cons_direct_args(&$exec.scope, [arg2, arg3, arg4], argn))
     }};
 
-    (@extract $args:ident; $t1:ident $t2:ident) => {{
+    (@extract $args:ident, $exec:ident; $t1:ident $t2:ident) => {{
         let Args([arg1, arg2, arg3, arg4, argn]) = $args;
-        ([arg1, arg2], cons_direct_args([arg3, arg4], argn))
+        ([arg1, arg2], cons_direct_args(&$exec.scope, [arg3, arg4], argn))
     }};
 
-    (@extract $args:ident; $t1:ident $t2:ident $t3:ident) => {{
+    (@extract $args:ident, $exec:ident; $t1:ident $t2:ident $t3:ident) => {{
         let Args([arg1, arg2, arg3, arg4, argn]) = $args;
-        ([arg1, arg2, arg3], cons_direct_args([arg4], argn))
+        ([arg1, arg2, arg3], cons_direct_args(&$exec.scope, [arg4], argn))
     }};
 
-    (@extract $args:ident; $t1:ident $t2:ident $t3:ident $t4:ident) => {{
+    (@extract $args:ident, $exec:ident; $t1:ident $t2:ident $t3:ident $t4:ident) => {{
         let Args([arg1, arg2, arg3, arg4, argn]) = $args;
         ([arg1, arg2, arg3, arg4], argn)
     }};
 
-    (@extract $args:ident; $t1:ident $t2:ident $t3:ident $t4:ident $t5:ident) => {{
+    (@extract $args:ident, $exec:ident; $t1:ident $t2:ident $t3:ident $t4:ident $t5:ident) => {{
         let Args([arg1, arg2, arg3, arg4, argn]) = $args;
         let pair = argn.cast::<Pair>().unwrap();
         ([arg1, arg2, arg3, arg4, pair.car()], pair.cdr())
@@ -994,66 +1388,68 @@ macro_rules! direct_args_rest {
 
 macro_rules! impl_rust_cont {
     ( $( $arg:ident ),* ) => {
-        impl<F, R, $( $arg, )* const N: usize> IntoRustContinuation<($($arg,)*), N> for F
+        impl<'gc, F, R, $( $arg, )* const N: usize> IntoRustContinuation<'gc, ($($arg,)*), N> for F
         where
-            F: Fn([Value; N], $( $arg, )* &mut ContBarrier) -> R + Send + Sync + 'static,
-            R: IntoApplication + 'static,
+            F: Fn([Value<'gc>; N], $( $arg, )* &mut Execution<'gc>, &GcScope<'gc>) -> R + Send + Sync + 'static,
+            R: IntoApplication<'gc>,
         $(
-            Value: TryInto<$arg>,
-            <Value as TryInto<$arg>>::Error: Into<Value>,
+            Value<'gc>: TryInto<$arg>,
+            <Value<'gc> as TryInto<$arg>>::Error: IntoValue<'gc>,
         )*
         {
-            fn into_rust_cont(self) -> RustContinuation {
+            fn into_rust_cont(self) -> RustContinuation<'gc> {
                 const {
                     assert_non_capturing::<F>();
                 }
 
-                RustContinuation(|args, barrier: &mut ContBarrier<'_>| {
-                    let env = barrier.pop_env_n::<N>();
-                    let values = direct_args!(args, barrier; $( $arg )*);
+                RustContinuation(|args, exec: &mut Execution<'gc>| {
+                    let scope = &exec.scope();
+                    let env = exec.pop_env_n::<N>();
+                    let values = direct_args!(args, exec; $( $arg )*);
                     let mut values = values.into_iter();
                     (unsafe { mem::conjure_zst::<F>() })(
                         env,
                         $(
-                            match <Value as TryInto<$arg>>::try_into(values.next().unwrap()) {
+                            match <Value<'gc> as TryInto<$arg>>::try_into(values.next().unwrap()) {
                                 Ok(val) => val,
-                                Err(err) => return raise(err.into(), barrier),
+                                Err(err) => return raise(err, exec),
                             },
                         )*
-                        barrier
-                    ).into_application(barrier)
+                        exec,
+                        scope,
+                    ).into_application(exec)
                 })
             }
         }
 
-        impl<F, R, $( $arg, )* const N: usize> IntoRustContinuation<($($arg,)* Rest), N> for F
+        impl<'gc, F, R, $( $arg, )* const N: usize> IntoRustContinuation<'gc, ($($arg,)* Rest<'gc>), N> for F
         where
-            F: Fn([Value; N], $( $arg, )* Rest) -> R + Send + Sync + 'static,
-            R: IntoApplication + 'static,
+            F: Fn([Value<'gc>; N], $( $arg, )* Rest<'gc>) -> R + Send + Sync + 'static,
+            R: IntoApplication<'gc>,
         $(
-            Value: TryInto<$arg>,
-            <Value as TryInto<$arg>>::Error: Into<Value>,
+            Value<'gc>: TryInto<$arg>,
+            <Value<'gc> as TryInto<$arg>>::Error: IntoValue<'gc>,
         )*
         {
-            fn into_rust_cont(self) -> RustContinuation {
+            fn into_rust_cont(self) -> RustContinuation<'gc> {
                 const {
                     assert_non_capturing::<F>();
                 }
 
-                RustContinuation(|args, barrier: &mut ContBarrier<'_>| {
-                    let env = barrier.pop_env_n::<N>();
-                    let (values, rest) = direct_args_rest!(args, barrier; $( $arg )*);
+                RustContinuation(|args, exec: &mut Execution<'gc>| {
+                    let env = exec.pop_env_n::<N>();
+                    let (values, rest) = direct_args_rest!(args, exec; $( $arg )*);
                     let mut values = values.into_iter();
                     (unsafe { mem::conjure_zst::<F>() })(
                         env,
                         $(
-                            match <Value as TryInto<$arg>>::try_into(values.next().unwrap()) {
+                            match <Value<'gc> as TryInto<$arg>>::try_into(values.next().unwrap()) {
                                 Ok(val) => val,
-                                Err(err) => return raise(err.into(), barrier),
+                                Err(err) => return raise(err, exec),
                             },
                         )*
                         Rest(rest)
-                    ).into_application(barrier)
+                    ).into_application(exec)
                 })
             }
         }
@@ -1121,13 +1517,20 @@ impl ProcDebugInfo {
 }
 
 #[define(name = "apply", lib = "(rnrs base builtins (6))")]
-pub fn apply(proc: Procedure, #[rest_args] args: Value) -> Result<Application, Exception> {
-    Ok(Application::new(proc, Args::from_list(splice_last(args)?)))
+pub fn apply<'gc>(
+    scope: &GcScope<'gc>,
+    proc: Procedure<'gc>,
+    #[rest_args] args: Value<'gc>,
+) -> Result<Application<'gc>, Exception> {
+    Ok(Application::new(
+        proc,
+        Args::from_list(splice_last(scope, args)?),
+    ))
 }
 
 /// Flatten the last element of a list with its own elements, i.e.
 /// `(a b (c d))` becomes `(a b c d)`.
-fn splice_last(args: Value) -> Result<Value, Exception> {
+fn splice_last<'gc>(scope: &GcScope<'gc>, args: Value<'gc>) -> Result<Value<'gc>, Exception> {
     let Some(pair) = args.cast::<Pair>() else {
         return Err(Exception::wrong_num_of_args(2, 1));
     };
@@ -1135,35 +1538,33 @@ fn splice_last(args: Value) -> Result<Value, Exception> {
     if cdr.is_null() {
         Ok(pair.car())
     } else {
-        Ok(Value::from(Pair::immutable(pair.car(), splice_last(cdr)?)))
+        Ok(Value::from(Pair::immutable(
+            scope,
+            pair.car(),
+            splice_last(scope, cdr)?,
+        )))
     }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 //
-// Continuation barriers
+// Executions
 //
 
-#[cfg(feature = "async")]
-type Param<'a> = &'a mut (dyn Any + Send + Sync);
-
-#[cfg(not(feature = "async"))]
-type Param<'a> = &'a mut dyn Any;
-
-/// A continuation barrier. Escape procedures created within a continuation
-/// barrier cannot be called within another barrier.
+/// One run of Scheme code. An escape procedure created within an execution
+/// cannot be called within another one.
 ///
 /// This structure also contains the dynamic state of the running program
 /// including winders, exception handlers, continuation marks, and parameters.
-pub struct ContBarrier<'a> {
-    /// The id of the barrier. Checked when calling an escape procedure
+pub struct Execution<'gc> {
+    /// The scope that the run is in.
+    scope: GcScope<'gc>,
+    /// The id of the execution. Checked when calling an escape procedure
     id: usize,
     /// The active dynamic state
-    state: DynState,
+    state: DynState<'gc>,
     /// The active call stack for the program
-    pub(crate) call_stack: StackRecord,
-    /// The active installed mutable parameters
-    params: HashMap<Symbol, Param<'a>>,
+    pub(crate) call_stack: StackRecord<'gc>,
     /// The application returned from the evaluation
     ///
     /// # Safety:
@@ -1172,21 +1573,113 @@ pub struct ContBarrier<'a> {
     /// JIT function, in which case it will contain a value. All of the places
     /// in which that occurs are on the scheme-rs side and we immediately take
     /// the value afterwards.
-    pub(crate) out: MaybeUninit<Application>,
+    pub(crate) out: MaybeUninit<Application<'gc>>,
+    /// Set by a known function that returned undefined and raised nothing: the
+    /// application that gives its result.
+    slow_call: Option<Application<'gc>>,
 }
 
-static NEXT_BARRIER_ID: AtomicUsize = AtomicUsize::new(0);
+unsafe impl<'gc> Trace for Execution<'gc> {
+    unsafe fn visit_children(&self, visitor: &mut dyn FnMut(HeapObject)) {
+        // Not `out`: it is initialized only while JIT code returns.
+        let Self {
+            scope: _,
+            id: _,
+            state,
+            call_stack,
+            out: _,
+            slow_call,
+        } = self;
+        unsafe {
+            state.visit_children(visitor);
+            call_stack.visit_children(visitor);
+            slow_call.visit_children(visitor);
+        }
+    }
 
-impl<'a> ContBarrier<'a> {
+    /// Never called: an execution is a root, and not in the heap.
+    unsafe fn finalize(&mut self) {}
+}
+
+/// The result of a bridge that JIT code can call directly, but that must leave the
+/// scope in some cases: to call Scheme, or to wait.
+///
+/// Such a bridge has one to three arguments and no [`Execution`].
+pub enum Known<'gc, T> {
+    Done(T),
+    /// The result is the one of this application, of a bridge with a `&mut Mutator`.
+    Slow(Application<'gc>),
+}
+
+/// Applies a bridge whose `#[env]` is `subject`.
+pub(crate) fn apply_outside<'gc, const N: usize>(
+    scope: &GcScope<'gc>,
+    primitive: impl Into<FuncPtr>,
+    subject: impl Into<Value<'gc>>,
+    args: [Value<'gc>; N],
+) -> Application<'gc> {
+    Application::new(Procedure::new(scope, [subject.into()], primitive), args)
+}
+
+impl<'gc> Execution<'gc> {
+    /// For the code that the macro makes.
+    #[doc(hidden)]
+    #[cold]
+    pub fn request(&mut self, app: Application<'gc>) -> Value<'gc> {
+        self.slow_call = Some(app);
+        Value::undefined()
+    }
+}
+
+/// After a known function returned undefined: runs its request, if it made one.
+/// Returns undefined if there is an error.
+///
+/// A pause can occur during the call. `values` are those that the frame of the JIT
+/// code has.
+#[runtime_fn]
+unsafe extern "C" fn call_slow<'gc>(
+    error: *mut Value<'gc>,
+    exec: *mut Execution<'gc>,
+    values: *const Value<'gc>,
+    num_values: u32,
+) -> *const () {
+    let exec = unsafe { exec.as_mut().unwrap_unchecked() };
+    let Some(app) = exec.slow_call.take() else {
+        return Value::into_raw(Value::undefined());
+    };
+    let scope = &exec.scope();
+    let callee = &mut Execution::new(scope);
+    let frame = Frame {
+        exec,
+        values,
+        num_values,
+    };
+    #[cfg(not(feature = "async"))]
+    let results = unsafe { scope.with_roots(&frame, || app.eval(callee)) };
+    #[cfg(feature = "async")]
+    let results = unsafe { scope.with_roots(&frame, || app.eval_sync(callee)) };
+    match results {
+        Ok(values) => Value::into_raw(values.into_iter().next().unwrap_or_else(Value::null)),
+        Err(err) => {
+            unsafe { error.write(Value::new(scope, err)) };
+            Value::into_raw(Value::undefined())
+        }
+    }
+}
+
+static NEXT_EXECUTION_ID: AtomicUsize = AtomicUsize::new(0);
+
+impl<'gc> Execution<'gc> {
     pub(crate) const CALL_STACK_OFFSET: usize = mem::offset_of!(Self, call_stack);
 
-    pub fn new() -> Self {
+    pub fn new(scope: &GcScope<'gc>) -> Self {
         let mut this = Self {
-            id: NEXT_BARRIER_ID.fetch_add(1, Ordering::Relaxed),
+            scope: scope.clone(),
+            id: NEXT_EXECUTION_ID.fetch_add(1, Ordering::Relaxed),
             state: DynState::default(),
-            call_stack: StackRecord::alloc(None),
-            params: HashMap::new(),
+            call_stack: StackRecord::alloc(scope, None),
             out: MaybeUninit::uninit(),
+            slow_call: None,
         };
 
         // The call stack always contains a top-level halt continuation:
@@ -1195,70 +1688,61 @@ impl<'a> ContBarrier<'a> {
         this
     }
 
+    pub fn scope(&self) -> GcScope<'gc> {
+        self.scope.clone()
+    }
+
     #[inline]
-    pub fn apply(&mut self, app: Application) {
+    pub fn apply(&mut self, app: Application<'gc>) {
         self.out.write(app);
     }
 
-    pub fn save(&mut self) -> CapturedContinuation {
+    pub fn save(&mut self) -> CapturedContinuation<'gc> {
         CapturedContinuation {
             id: self.id,
             state: self.state.clone(),
-            call_stack: self.call_stack.seal(),
+            call_stack: self.call_stack.seal(&self.scope),
         }
     }
 
-    pub fn add_param(
-        &mut self,
-        key: impl Into<Symbol>,
-        #[cfg(feature = "async")] val: &'a mut (impl Any + Send + Sync),
-        #[cfg(not(feature = "async"))] val: &'a mut impl Any,
-    ) {
-        self.params.insert(key.into(), val);
-    }
-
-    pub fn get_param<'b>(&'b mut self, key: impl Into<Symbol>) -> Option<Param<'b>> {
-        self.params.get_mut(&key.into()).map(|v| v.deref_mut())
-    }
-
-    pub fn get_params_disjoint<'b, const N: usize>(
-        &'b mut self,
-        keys: [&Symbol; N],
-    ) -> [Option<Param<'b>>; N] {
-        self.params
-            .get_disjoint_mut(keys)
-            .map(|v| v.map(|v| v.deref_mut()))
-    }
-
-    pub fn iter_params<'b>(&'b mut self) -> impl Iterator<Item = (Symbol, Param<'b>)> {
-        self.params.iter_mut().map(|(k, v)| (*k, v.deref_mut()))
-    }
-
-    /// Constructs a child barrier from the current barrier, extracting an array
-    /// of parameters that are not automatically passed onto the child.
-    pub fn child_barrier<'b, 'c, const N: usize>(
-        &'b mut self,
-        params: [impl Into<Symbol>; N],
-    ) -> ([Option<Param<'b>>; N], ContBarrier<'c>)
-    where
-        'b: 'c,
-    {
-        let param_to_index = params
-            .into_iter()
-            .enumerate()
-            .map(|(idx, param)| (param.into(), idx))
-            .collect::<HashMap<_, _>>();
-        let mut params = [const { None }; N];
-        let mut child_barrier = ContBarrier::from(self.save());
-        for (key, value) in self.params.iter_mut() {
-            let value = value.deref_mut();
-            if let Some(idx) = param_to_index.get(key) {
-                params[*idx] = Some(value);
-            } else {
-                child_barrier.params.insert(*key, value);
-            }
+    /// Suspend an [`Execution`] for a one-shot async await, retaining its `StackBlock`
+    /// tail so resume avoids allocating a new 16 KiB block.
+    #[cfg(feature = "async")]
+    pub(crate) fn suspend(&mut self) -> SuspendedExecution<'gc> {
+        let scope = self.scope();
+        SuspendedExecution {
+            id: self.id,
+            state: self.state.clone(),
+            stack: self.call_stack.suspend(&scope),
         }
-        (params, child_barrier)
+    }
+
+    /// Resume an [`Execution`] from a [`SuspendedExecution`].
+    #[cfg(feature = "async")]
+    pub(crate) fn resume(scope: &GcScope<'gc>, suspended: &SuspendedExecution<'gc>) -> Self {
+        Self {
+            scope: scope.clone(),
+            id: suspended.id,
+            state: suspended.state.clone(),
+            call_stack: StackRecord::resume(scope, &suspended.stack),
+            out: MaybeUninit::uninit(),
+            slow_call: None,
+        }
+    }
+
+    /// An execution that inherits the dynamic state of this one.
+    pub fn child(&mut self) -> Execution<'gc> {
+        let CapturedContinuation {
+            state, call_stack, ..
+        } = self.save();
+        Execution {
+            scope: self.scope(),
+            id: NEXT_EXECUTION_ID.fetch_add(1, Ordering::Relaxed),
+            state,
+            call_stack: StackRecord::alloc(&self.scope, Some(call_stack)),
+            slow_call: None,
+            out: MaybeUninit::uninit(),
+        }
     }
 
     /*
@@ -1290,20 +1774,17 @@ impl<'a> ContBarrier<'a> {
     // searching isn't _great_, although in practice I can't imagine this stack
     // will ever get very large.
 
-    pub fn current_exception_handler(&self) -> Option<Procedure> {
-        self.state
-            .dyn_stack
-            .iter()
-            .rev()
-            .find_map(|elem| match elem {
-                DynStackElem::ExceptionHandler(proc) => Some(proc.clone()),
-                _ => None,
-            })
+    pub fn current_exception_handler(&self) -> Option<Procedure<'gc>> {
+        self.state.stack().iter().rev().find_map(|elem| match elem {
+            DynStackElem::ExceptionHandler(proc) => Some(proc.clone()),
+            _ => None,
+        })
     }
 
-    pub fn current_input_port(&self) -> Port {
-        static STDIN: LazyLock<Port> = LazyLock::new(|| {
+    pub fn current_input_port(&self) -> Port<'gc> {
+        static STDIN: StaticEmbedded<PortInner<'static>> = StaticEmbedded::new(|scope| {
             Port::new(
+                scope,
                 "<stdin>",
                 #[cfg(not(feature = "async"))]
                 std::io::stdin(),
@@ -1312,21 +1793,23 @@ impl<'a> ContBarrier<'a> {
                 BufferMode::Line,
                 Some(Transcoder::native()),
             )
+            .0
         });
         self.state
-            .dyn_stack
+            .stack()
             .iter()
             .rev()
             .find_map(|elem| match elem {
                 DynStackElem::CurrentInputPort(port) => Some(port.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| STDIN.clone())
+            .unwrap_or_else(|| Port(STDIN.get(&self.scope)))
     }
 
-    pub fn current_output_port(&self) -> Port {
-        static STDOUT: LazyLock<Port> = LazyLock::new(|| {
+    pub fn current_output_port(&self) -> Port<'gc> {
+        static STDOUT: StaticEmbedded<PortInner<'static>> = StaticEmbedded::new(|scope| {
             Port::new(
+                scope,
                 "<stdout>",
                 #[cfg(not(feature = "async"))]
                 std::io::stdout(),
@@ -1337,53 +1820,55 @@ impl<'a> ContBarrier<'a> {
                 BufferMode::None,
                 Some(Transcoder::native()),
             )
+            .0
         });
         self.state
-            .dyn_stack
+            .stack()
             .iter()
             .rev()
             .find_map(|elem| match elem {
                 DynStackElem::CurrentOutputPort(port) => Some(port.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| STDOUT.clone())
+            .unwrap_or_else(|| Port(STDOUT.get(&self.scope)))
     }
 
-    pub(crate) fn push_dyn_stack(&mut self, elem: DynStackElem) {
-        self.state.dyn_stack.push(elem);
+    pub(crate) fn push_dyn_stack(&mut self, elem: DynStackElem<'gc>) {
+        self.state.push(&self.scope, elem);
     }
 
-    pub(crate) fn pop_dyn_stack(&mut self) -> Option<DynStackElem> {
-        self.state.dyn_stack.pop()
+    pub(crate) fn pop_dyn_stack(&mut self) -> Option<DynStackElem<'gc>> {
+        self.state.pop(&self.scope)
     }
 
-    pub(crate) fn dyn_stack_last(&self) -> Option<&DynStackElem> {
-        self.state.dyn_stack.last()
+    pub(crate) fn dyn_stack_last(&self) -> Option<&DynStackElem<'gc>> {
+        self.state.stack().last()
     }
 
     pub(crate) fn dyn_stack_len(&self) -> usize {
-        self.state.dyn_stack.len()
+        self.state.stack().len()
     }
 
     pub(crate) fn dyn_stack_is_empty(&self) -> bool {
-        self.state.dyn_stack.is_empty()
+        self.state.stack().is_empty()
     }
 
     /// Push a Rust continuation onto the current call stack.
     #[allow(private_bounds)]
     pub fn push_cont<A, const N: usize>(
         &mut self,
-        env: [Value; N],
-        cont: impl IntoRustContinuation<A, N>,
+        env: [Value<'gc>; N],
+        cont: impl IntoRustContinuation<'gc, A, N>,
     ) {
         for env in env.into_iter() {
-            self.call_stack.push(env);
+            self.push_env(env);
         }
-        self.call_stack.push(Value::from(cont.into_rust_cont()));
+        self.push_env(Value::new(&self.scope, cont.into_rust_cont()));
     }
 
-    pub fn call_cont(&mut self, args: Args) -> Application {
-        let ret_addr = self.call_stack.pop();
+    pub fn call_cont(&mut self, args: impl Into<Args<'gc>>) -> Application<'gc> {
+        let args = args.into();
+        let ret_addr = self.pop_env();
         if let Some(ret_addr) = ret_addr.cast::<ReturnAddress>() {
             // Return the JIT continuation to the trampoline. When
             // `become` is stabalized this will no longer be necessary.
@@ -1397,20 +1882,24 @@ impl<'a> ContBarrier<'a> {
         }
     }
 
-    pub(crate) fn pop_env_n<const N: usize>(&mut self) -> [Value; N] {
+    pub(crate) fn pop_env_n<const N: usize>(&mut self) -> [Value<'gc>; N] {
         let mut env = std::array::from_fn(|_| self.pop_env());
         env.reverse();
         env
     }
 
-    pub(crate) fn pop_env(&mut self) -> Value {
-        self.call_stack.pop()
+    pub(crate) fn push_env(&mut self, value: Value<'gc>) {
+        self.call_stack.push(&self.scope, value);
+    }
+
+    pub(crate) fn pop_env(&mut self) -> Value<'gc> {
+        self.call_stack.pop(&self.scope)
     }
 
     pub(crate) fn pop_return_address(&mut self) -> Option<ReturnAddress> {
         let top = self.call_stack.top();
         if let Some(ret_addr) = top.cast() {
-            let _ = self.call_stack.pop();
+            let _ = self.pop_env();
             Some(ret_addr)
         } else {
             None
@@ -1418,86 +1907,93 @@ impl<'a> ContBarrier<'a> {
     }
 }
 
-impl Default for ContBarrier<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
+/// The state of an [`Execution`] that a continuation reinstates.
+#[cfg(feature = "async")]
+#[derive(Trace, Embeddable)]
+#[scheme(name = "suspended-execution", sealed = true, opaque = true)]
+pub(crate) struct SuspendedExecution<'gc> {
+    #[trace(skip)]
+    id: usize,
+    state: DynState<'gc>,
+    stack: SuspendedStack<'gc>,
 }
 
-impl<'a, 'b, 'c> From<&'b mut ContBarrier<'a>> for ContBarrier<'c>
-where
-    'b: 'c,
-{
-    fn from(value: &'b mut ContBarrier<'a>) -> Self {
-        let mut new_barrier = ContBarrier::from(value.save());
-        for (key, value) in value.params.iter_mut() {
-            new_barrier.params.insert(*key, value.deref_mut());
-        }
-        new_barrier
-    }
-}
-
-/// A copy of [`ContBarrier`] without mutable parameters
 #[derive(Clone, Trace, Embeddable)]
 #[scheme(name = "%captured-continuation", sealed = true, opaque = true)]
-pub struct CapturedContinuation {
+pub struct CapturedContinuation<'gc> {
     id: usize,
-    state: DynState,
-    call_stack: SealedStackRecord,
+    state: DynState<'gc>,
+    call_stack: SealedStackRecord<'gc>,
 }
 
-impl CapturedContinuation {
-    pub(crate) fn dyn_stack_get(&self, idx: usize) -> Option<&DynStackElem> {
-        self.state.dyn_stack.get(idx)
+impl<'gc> CapturedContinuation<'gc> {
+    pub(crate) fn dyn_stack_get(&self, idx: usize) -> Option<&DynStackElem<'gc>> {
+        self.state.stack().get(idx)
     }
 
     pub(crate) fn dyn_stack_len(&self) -> usize {
-        self.state.dyn_stack.len()
+        self.state.stack().len()
     }
 }
 
-impl From<CapturedContinuation> for ContBarrier<'_> {
-    fn from(value: CapturedContinuation) -> Self {
-        ContBarrier {
-            id: NEXT_BARRIER_ID.fetch_add(1, Ordering::Relaxed),
-            state: value.state,
-            call_stack: StackRecord::alloc(Some(value.call_stack)),
-            params: HashMap::default(),
-            out: MaybeUninit::uninit(),
-        }
-    }
+fn captured_continuation<'gc>(exec: &mut Execution<'gc>) -> Value<'gc> {
+    let scope = &exec.scope();
+    Value::new(scope, exec.save())
 }
 
 #[derive(Clone, Default, Trace)]
-pub(crate) struct DynState {
-    dyn_stack: Vec<DynStackElem>,
+pub(crate) struct DynState<'gc> {
+    dyn_stack: Option<HeapArray<'gc, DynStackElem<'gc>>>,
 }
 
-impl DynState {
+impl<'gc> DynState<'gc> {
     /// Ports cross a spawn boundary; winders, handlers, and prompts do not.
     #[allow(dead_code)]
-    fn spawn_snapshot(&self) -> DynState {
+    fn spawn_snapshot(&self, scope: &GcScope<'gc>) -> DynState<'gc> {
+        let kept: Vec<_> = self
+            .stack()
+            .iter()
+            .filter(|elem| elem.crosses_spawn())
+            .cloned()
+            .collect();
+
         DynState {
-            dyn_stack: self
-                .dyn_stack
-                .iter()
-                .filter(|elem| elem.crosses_spawn())
-                .cloned()
-                .collect(),
+            dyn_stack: (!kept.is_empty()).then(|| heap_array(scope, kept)),
         }
+    }
+
+    fn stack(&self) -> &[DynStackElem<'gc>] {
+        self.dyn_stack.as_deref().unwrap_or(&[])
+    }
+
+    fn push(&mut self, scope: &GcScope<'gc>, elem: DynStackElem<'gc>) {
+        let stack = self.stack();
+        let new = heap_array_with_len(
+            scope,
+            stack.len() + 1,
+            stack.iter().cloned().chain(once(elem)),
+        );
+        self.dyn_stack = Some(new);
+    }
+
+    fn pop(&mut self, scope: &GcScope<'gc>) -> Option<DynStackElem<'gc>> {
+        let (last, rest) = self.stack().split_last()?;
+        let last = last.clone();
+        self.dyn_stack = (!rest.is_empty()).then(|| heap_array(scope, rest.iter().cloned()));
+        Some(last)
     }
 }
 
 #[derive(Clone, PartialEq, Trace)]
-pub(crate) enum DynStackElem {
-    Prompt(Prompt),
-    Winder(Winder),
-    ExceptionHandler(Procedure),
-    CurrentInputPort(Port),
-    CurrentOutputPort(Port),
+pub(crate) enum DynStackElem<'gc> {
+    Prompt(Prompt<'gc>),
+    Winder(Winder<'gc>),
+    ExceptionHandler(Procedure<'gc>),
+    CurrentInputPort(Port<'gc>),
+    CurrentOutputPort(Port<'gc>),
 }
 
-impl DynStackElem {
+impl<'gc> DynStackElem<'gc> {
     #[allow(dead_code)]
     fn crosses_spawn(&self) -> bool {
         matches!(
@@ -1507,22 +2003,23 @@ impl DynStackElem {
     }
 }
 
-pub(crate) fn pop_dyn_stack(
-    _env: [Value; 0],
-    args: Rest,
-    barrier: &mut ContBarrier,
-) -> Application {
-    barrier.pop_dyn_stack();
-    barrier.call_cont(Args::from_list(args.0))
+pub(crate) fn pop_dyn_stack<'gc>(
+    _env: [Value<'gc>; 0],
+    args: Rest<'gc>,
+    exec: &mut Execution<'gc>,
+    _scope: &GcScope<'gc>,
+) -> Application<'gc> {
+    exec.pop_dyn_stack();
+    exec.call_cont(Args::from_list(args.0))
 }
 
 /*
 #[cfg(feature = "continuation-marks")]
 #[define(name = "print-trace", lib = "(scheme-rs tracing (6))")]
-pub fn print_trace(barrier: &mut ContBarrier) {
+pub fn print_trace(exec: &mut Execution) {
     println!(
         "trace: {:#?}",
-        barrier.current_marks(Symbol::intern("trace"))
+        exec.current_marks(Symbol::intern("trace"))
     );
 }
 */
@@ -1536,33 +2033,46 @@ pub fn print_trace(barrier: &mut ContBarrier) {
     name = "call-with-current-continuation",
     lib = "(rnrs base builtins (6))"
 )]
-pub fn call_with_current_continuation(proc: Procedure, barrier: &mut ContBarrier) -> Application {
-    let escape_proc = Procedure::new([Value::from(barrier.save())], FuncPtr::Bridge(escape_proc));
+pub fn call_with_current_continuation<'gc>(
+    proc: Procedure<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Application<'gc> {
+    let scope = &exec.scope();
+    let escape_proc = Procedure::new(
+        scope,
+        [captured_continuation(exec)],
+        FuncPtr::Bridge(escape_proc),
+    );
 
-    Application::new(proc, Args::pack([Value::from(escape_proc)]))
+    Application::new(proc, [Value::from(escape_proc)])
 }
 
 /// Prepare the continuation for call/cc. Clones the continuation environment
 /// and creates a closure that calls the appropriate winders.
 #[define]
-fn escape_proc(
-    #[env] new_program_state: Embedded<CapturedContinuation>,
-    #[rest_args] args: Value,
-    barrier: &mut ContBarrier,
-) -> Result<Application, Exception> {
-    if new_program_state.id != barrier.id {
+fn escape_proc<'gc>(
+    #[env] new_program_state: Embedded<'gc, CapturedContinuation<'static>>,
+    #[rest_args] args: Value<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Result<Application<'gc>, Exception> {
+    let scope = &exec.scope();
+    if new_program_state.id != exec.id {
         return Err(Exception::error("attempt to cross continuation barrier"));
     }
 
-    barrier
-        .call_stack
-        .reinstate(new_program_state.call_stack.clone());
-    barrier.push_cont([args, Value::from(new_program_state)], unwind);
+    exec.call_stack
+        .reinstate(scope, new_program_state.call_stack.clone());
+    exec.push_cont([args, Value::from(new_program_state)], unwind);
 
-    Ok(barrier.call_cont(Args::pack([])))
+    Ok(exec.call_cont([]))
 }
 
-fn unwind(env: [Value; 2], _args: Rest, barrier: &mut ContBarrier) -> Application {
+fn unwind<'gc>(
+    env: [Value<'gc>; 2],
+    _args: Rest<'gc>,
+    exec: &mut Execution<'gc>,
+    _scope: &GcScope<'gc>,
+) -> Application<'gc> {
     let [args, dest_stack_val] = env;
     let dest_stack = dest_stack_val
         .clone()
@@ -1570,30 +2080,34 @@ fn unwind(env: [Value; 2], _args: Rest, barrier: &mut ContBarrier) -> Applicatio
         .unwrap();
     let dest_stack_read = dest_stack.as_ref();
 
-    while !barrier.dyn_stack_is_empty()
-        && (barrier.dyn_stack_len() > dest_stack_read.dyn_stack_len()
-            || barrier.dyn_stack_last()
-                != dest_stack_read.dyn_stack_get(barrier.dyn_stack_len() - 1))
+    while !exec.dyn_stack_is_empty()
+        && (exec.dyn_stack_len() > dest_stack_read.dyn_stack_len()
+            || exec.dyn_stack_last() != dest_stack_read.dyn_stack_get(exec.dyn_stack_len() - 1))
     {
-        match barrier.pop_dyn_stack() {
+        match exec.pop_dyn_stack() {
             None => {
                 break;
             }
             Some(DynStackElem::Winder(winder)) => {
                 // Call the out winder while unwinding
-                barrier.push_cont([args, dest_stack_val], unwind);
-                return Application::new(winder.out_thunk, Args::pack([]));
+                exec.push_cont([args, dest_stack_val], unwind);
+                return Application::new(winder.out_thunk, []);
             }
             _ => (),
         };
     }
 
     // Begin winding
-    barrier.push_cont([args, dest_stack_val, Value::from(false)], wind);
-    barrier.call_cont(Args::pack([]))
+    exec.push_cont([args, dest_stack_val, Value::immediate_from(false)], wind);
+    exec.call_cont([])
 }
 
-fn wind(env: [Value; 3], _args: Rest, barrier: &mut ContBarrier) -> Application {
+fn wind<'gc>(
+    env: [Value<'gc>; 3],
+    _args: Rest<'gc>,
+    exec: &mut Execution<'gc>,
+    scope: &GcScope<'gc>,
+) -> Application<'gc> {
     let [args, dest_stack_val, winder] = env;
     let dest_stack = dest_stack_val
         .clone()
@@ -1603,46 +2117,44 @@ fn wind(env: [Value; 3], _args: Rest, barrier: &mut ContBarrier) -> Application 
 
     if winder.is_true() {
         let winder = winder.try_to::<Embedded<Winder>>().unwrap();
-        barrier.push_dyn_stack(DynStackElem::Winder(winder.as_ref().clone()));
+        exec.push_dyn_stack(DynStackElem::Winder(winder.as_ref().clone()));
     }
 
-    while barrier.dyn_stack_len() < dest_stack_read.dyn_stack_len() {
-        match dest_stack_read
-            .dyn_stack_get(barrier.dyn_stack_len())
-            .cloned()
-        {
+    while exec.dyn_stack_len() < dest_stack_read.dyn_stack_len() {
+        match dest_stack_read.dyn_stack_get(exec.dyn_stack_len()).cloned() {
             None => {
                 break;
             }
             Some(DynStackElem::Winder(winder)) => {
                 // Call the in winder while winding
                 let in_thunk = winder.in_thunk.clone();
-                barrier.push_cont([args, dest_stack_val, Value::from(winder)], wind);
-                return Application::new(in_thunk, Args::pack([]));
+                let winder = Value::new(scope, winder);
+                exec.push_cont([args, dest_stack_val, winder], wind);
+                return Application::new(in_thunk, []);
             }
-            Some(elem) => barrier.push_dyn_stack(elem),
+            Some(elem) => exec.push_dyn_stack(elem),
         }
     }
 
-    barrier.call_cont(Args::from_list(args))
+    exec.call_cont(Args::from_list(args))
 }
 
 #[define(name = "call-with-values", lib = "(rnrs base builtins (6))")]
-pub fn call_with_values(
-    producer: Procedure,
-    consumer: Procedure,
-    barrier: &mut ContBarrier,
-) -> Application {
+pub fn call_with_values<'gc>(
+    producer: Procedure<'gc>,
+    consumer: Procedure<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Application<'gc> {
     producer.call_with_cont(
-        Args::pack([]),
+        [],
         [Value::from(consumer)],
-        |[consumer]: [Value; 1], args: Rest, _: &mut ContBarrier| {
+        |[consumer]: [Value<'gc>; 1], args: Rest<'gc>, _: &mut Execution<'gc>, _: &GcScope<'gc>| {
             Application::new(
                 consumer.cast::<Procedure>().unwrap(),
                 Args::from_list(args.0),
             )
         },
-        barrier,
+        exec,
     )
 }
 
@@ -1653,52 +2165,61 @@ pub fn call_with_values(
 
 #[derive(Clone, Debug, Trace, PartialEq, Embeddable)]
 #[scheme(name = "%winder", sealed = true, opaque = true)]
-pub(crate) struct Winder {
-    pub(crate) in_thunk: Procedure,
-    pub(crate) out_thunk: Procedure,
+pub(crate) struct Winder<'gc> {
+    pub(crate) in_thunk: Procedure<'gc>,
+    pub(crate) out_thunk: Procedure<'gc>,
 }
 
 #[define(name = "dynamic-wind", lib = "(rnrs base builtins (6))")]
-pub fn dynamic_wind(
-    in_thunk: Procedure,
-    body_thunk: Procedure,
-    out_thunk: Procedure,
-    barrier: &mut ContBarrier,
-) -> Application {
+pub fn dynamic_wind<'gc>(
+    in_thunk: Procedure<'gc>,
+    body_thunk: Procedure<'gc>,
+    out_thunk: Procedure<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Application<'gc> {
     // Call the in thunk:
     in_thunk.call_with_cont(
-        Args::pack([]),
+        [],
         [
             Value::from(in_thunk.clone()),
             Value::from(body_thunk),
             Value::from(out_thunk),
         ],
-        |[in_thunk, body_thunk, out_thunk]: [Value; 3], _: Rest, barrier: &mut ContBarrier| {
-            barrier.push_dyn_stack(DynStackElem::Winder(Winder {
+        |[in_thunk, body_thunk, out_thunk]: [Value<'gc>; 3],
+         _: Rest<'gc>,
+         exec: &mut Execution<'gc>,
+         _: &GcScope<'gc>| {
+            exec.push_dyn_stack(DynStackElem::Winder(Winder {
                 in_thunk: in_thunk.cast().unwrap(),
                 out_thunk: out_thunk.cast().unwrap(),
             }));
             // Call the body thunk:
             body_thunk.cast::<Procedure>().unwrap().call_with_cont(
-                Args::pack([]),
-                [out_thunk.clone()],
-                |[out_thunk]: [Value; 1], args: Rest, barrier: &mut ContBarrier| {
+                [],
+                [out_thunk],
+                |[out_thunk]: [Value<'gc>; 1],
+                 args: Rest<'gc>,
+                 exec: &mut Execution<'gc>,
+                 _: &GcScope<'gc>| {
                     // Pop the dyn stack:
-                    barrier.pop_dyn_stack();
+                    exec.pop_dyn_stack();
                     // Save the arguments and call the out thunk:
                     out_thunk.cast::<Procedure>().unwrap().call_with_cont(
-                        Args::pack([]),
+                        [],
                         [args.0],
-                        |[body_thunk_res]: [Value; 1], _: Rest, barrier: &mut ContBarrier| {
-                            barrier.call_cont(Args::from_list(body_thunk_res.clone()))
+                        |[body_thunk_res]: [Value<'gc>; 1],
+                         _: Rest<'gc>,
+                         exec: &mut Execution<'gc>,
+                         _: &GcScope<'gc>| {
+                            exec.call_cont(Args::from_list(body_thunk_res))
                         },
-                        barrier,
+                        exec,
                     )
                 },
-                barrier,
+                exec,
             )
         },
-        barrier,
+        exec,
     )
 }
 
@@ -1708,87 +2229,103 @@ pub fn dynamic_wind(
 //
 
 #[derive(Clone, PartialEq, Trace)]
-pub(crate) struct Prompt {
+pub(crate) struct Prompt<'gc> {
     tag: Symbol,
-    handler: Procedure,
-    k: SealedStackRecord,
+    handler: Procedure<'gc>,
+    k: SealedStackRecord<'gc>,
 }
 
 #[derive(Trace, Embeddable)]
 #[scheme(name = "%delimited-continuation", sealed = true, opaque = true)]
-struct DelimitedContinuation {
+struct DelimitedContinuation<'gc> {
     id: usize,
-    state: DynState,
-    delim_call_stack: Option<SealedStackRecord>,
+    state: DynState<'gc>,
+    delim_call_stack: Option<SealedStackRecord<'gc>>,
 }
 
-impl DelimitedContinuation {
-    pub(crate) fn dyn_stack_get(&self, idx: usize) -> Option<&DynStackElem> {
-        self.state.dyn_stack.get(idx)
+impl<'gc> DelimitedContinuation<'gc> {
+    pub(crate) fn dyn_stack_get(&self, idx: usize) -> Option<&DynStackElem<'gc>> {
+        self.state.stack().get(idx)
     }
 }
 
 #[define(name = "call-with-prompt", lib = "(prompts)")]
-pub fn call_with_prompt(
+pub fn call_with_prompt<'gc>(
     tag: Symbol,
-    thunk: Procedure,
-    handler: Procedure,
-    barrier: &mut ContBarrier,
-) -> Application {
-    let k = barrier.call_stack.seal();
-    barrier.push_dyn_stack(DynStackElem::Prompt(Prompt { tag, handler, k }));
-    barrier.push_cont([], pop_dyn_stack);
-    Application::new(thunk, Args::pack([]))
+    thunk: Procedure<'gc>,
+    handler: Procedure<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Application<'gc> {
+    let scope = &exec.scope();
+    let k = exec.call_stack.seal(scope);
+    exec.push_dyn_stack(DynStackElem::Prompt(Prompt { tag, handler, k }));
+    exec.push_cont([], pop_dyn_stack);
+    Application::new(thunk, [])
 }
 
 #[define(name = "abort-to-prompt", lib = "(prompts)")]
-pub fn abort_to_prompt(
+pub fn abort_to_prompt<'gc>(
     tag: Symbol,
-    #[rest_args] rest_args: Value,
-    barrier: &mut ContBarrier,
-) -> Application {
-    let saved = Value::from(barrier.save());
-    barrier.push_cont([rest_args, Value::from(tag), saved], unwind_to_prompt);
-    barrier.call_cont(Args::pack([]))
+    #[rest_args] rest_args: Value<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Application<'gc> {
+    let saved = captured_continuation(exec);
+    exec.push_cont(
+        [rest_args, Value::immediate_from(tag), saved],
+        unwind_to_prompt,
+    );
+    exec.call_cont([])
 }
 
-fn unwind_to_prompt(env: [Value; 3], _args: Rest, barrier: &mut ContBarrier) -> Application {
-    let [args, tag_val, saved_barrier] = env;
-    let tag: Symbol = tag_val.clone().try_into().unwrap();
+fn unwind_to_prompt<'gc>(
+    env: [Value<'gc>; 3],
+    _args: Rest<'gc>,
+    exec: &mut Execution<'gc>,
+    scope: &GcScope<'gc>,
+) -> Application<'gc> {
+    let [args, tag_val, saved_exec] = env;
+    let tag: Symbol = tag_val.try_into().unwrap();
 
     loop {
-        return match barrier.pop_dyn_stack() {
-            None => Application::halt_err(Value::from(Exception::error(format!(
-                "no prompt tag {tag} found"
-            )))),
+        return match exec.pop_dyn_stack() {
+            None => Application::halt_err(Value::new(
+                scope,
+                Exception::error(format!("no prompt tag {tag} found")),
+            )),
             Some(DynStackElem::Prompt(Prompt {
                 tag: prompt_tag,
                 handler,
                 k,
             })) if prompt_tag == tag => {
-                let saved_barrier = saved_barrier
+                let saved_exec = saved_exec
                     .try_to::<Embedded<CapturedContinuation>>()
                     .unwrap();
+                let saved = saved_exec.as_ref().state.stack();
+                let rest = &saved[exec.dyn_stack_len() + 1..];
                 let delimited = DelimitedContinuation {
-                    id: saved_barrier.id,
+                    id: saved_exec.id,
                     state: DynState {
-                        dyn_stack: saved_barrier.as_ref().state.dyn_stack
-                            [barrier.dyn_stack_len() + 1..]
-                            .to_vec(),
+                        dyn_stack: (!rest.is_empty())
+                            .then(|| heap_array(scope, rest.iter().cloned())),
                     },
-                    delim_call_stack: saved_barrier.call_stack.delimit(&k),
+                    delim_call_stack: saved_exec.call_stack.delimit(scope, &k),
                 };
                 let delimited_escape_proc = Procedure::new(
-                    [Value::from(delimited)],
+                    scope,
+                    [Value::new(scope, delimited)],
                     FuncPtr::Bridge(delimited_continuation),
                 );
-                barrier.call_stack.reinstate(k);
-                let args = Value::from(Pair::immutable(Value::from(delimited_escape_proc), args));
+                exec.call_stack.reinstate(scope, k);
+                let args = Value::from(Pair::immutable(
+                    scope,
+                    Value::from(delimited_escape_proc),
+                    args,
+                ));
                 Application::new(handler, Args::from_list(args))
             }
             Some(DynStackElem::Winder(winder)) => {
-                barrier.push_cont([args, tag_val, saved_barrier], unwind_to_prompt);
-                Application::new(winder.out_thunk, Args::pack([]))
+                exec.push_cont([args, tag_val, saved_exec], unwind_to_prompt);
+                Application::new(winder.out_thunk, [])
             }
             _ => continue,
         };
@@ -1796,36 +2333,41 @@ fn unwind_to_prompt(env: [Value; 3], _args: Rest, barrier: &mut ContBarrier) -> 
 }
 
 #[define]
-fn delimited_continuation(
-    #[env] new_program_state: Embedded<DelimitedContinuation>,
-    #[rest_args] rest_args: Value,
-    barrier: &mut ContBarrier,
-) -> Result<Application, Exception> {
-    if new_program_state.id != barrier.id {
+fn delimited_continuation<'gc>(
+    #[env] new_program_state: Embedded<'gc, DelimitedContinuation<'static>>,
+    #[rest_args] rest_args: Value<'gc>,
+    exec: &mut Execution<'gc>,
+) -> Result<Application<'gc>, Exception> {
+    let scope = &exec.scope();
+    if new_program_state.id != exec.id {
         return Err(Exception::error("attempt to cross continuation barrier"));
     }
 
-    let caller = barrier.call_stack.seal();
+    let caller = exec.call_stack.seal(scope);
     if let Some(delim_call_stack) = &new_program_state.delim_call_stack {
-        barrier
-            .call_stack
-            .reinstate(delim_call_stack.splice_onto(caller));
+        exec.call_stack
+            .reinstate(scope, delim_call_stack.splice_onto(scope, caller));
     }
 
     // Restore the captured dynamic stack entries and rewind
-    barrier.push_cont(
+    exec.push_cont(
         [
             rest_args,
             Value::from(new_program_state),
-            Value::from(0),
-            Value::from(false),
+            Value::new(scope, 0),
+            Value::immediate_from(false),
         ],
         wind_delim,
     );
-    Ok(barrier.call_cont(Args::pack([])))
+    Ok(exec.call_cont([]))
 }
 
-fn wind_delim(env: [Value; 4], _args: Rest, barrier: &mut ContBarrier) -> Application {
+fn wind_delim<'gc>(
+    env: [Value<'gc>; 4],
+    _args: Rest<'gc>,
+    exec: &mut Execution<'gc>,
+    scope: &GcScope<'gc>,
+) -> Application<'gc> {
     let [args, dest_stack_val, idx, winder] = env;
     let dest_stack = dest_stack_val
         .clone()
@@ -1835,26 +2377,58 @@ fn wind_delim(env: [Value; 4], _args: Rest, barrier: &mut ContBarrier) -> Applic
 
     if winder.is_true() {
         let winder = winder.try_to::<Embedded<Winder>>().unwrap();
-        barrier.push_dyn_stack(DynStackElem::Winder(winder.as_ref().clone()));
+        exec.push_dyn_stack(DynStackElem::Winder(winder.as_ref().clone()));
     }
 
     while let Some(elem) = dest_stack.as_ref().dyn_stack_get(idx) {
         idx += 1;
 
         if let DynStackElem::Winder(winder) = elem {
-            barrier.push_cont(
+            exec.push_cont(
                 [
                     args,
                     dest_stack_val,
-                    Value::from(idx),
-                    Value::from(winder.clone()),
+                    Value::new(scope, idx),
+                    Value::new(scope, winder.clone()),
                 ],
                 wind_delim,
             );
-            return Application::new(winder.in_thunk.clone(), Args::pack([]));
+            return Application::new(winder.in_thunk.clone(), []);
         }
-        barrier.push_dyn_stack(elem.clone());
+        exec.push_dyn_stack(elem.clone());
     }
 
-    barrier.call_cont(Args::from_list(args))
+    exec.call_cont(Args::from_list(args))
+}
+
+#[cfg(all(test, not(feature = "async")))]
+mod test {
+    use super::*;
+    use crate::{
+        gc::{heap, init_gc},
+        stack::test::{canary, collect},
+    };
+
+    #[test]
+    fn an_execution_keeps_its_winders_and_its_slow_call() {
+        static FREED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+        let freed = || FREED.each_ref().map(|n| n.load(Ordering::Relaxed));
+        _ = init_gc();
+        heap().mutator().enter(|scope| unsafe {
+            let [in_thunk, out_thunk, slow] = FREED
+                .each_ref()
+                .map(|n| Procedure::new(scope, [canary(scope, n)], escape_proc as BridgePtr));
+            let mut exec = Execution::new(scope);
+            exec.push_dyn_stack(DynStackElem::Winder(Winder {
+                in_thunk,
+                out_thunk,
+            }));
+            exec.request(Application::new(slow, []));
+            collect(scope, &exec);
+            assert_eq!(freed(), [0, 0, 0]);
+            drop(exec);
+            collect(scope, &());
+            assert_eq!(freed(), [1, 1, 1]);
+        });
+    }
 }
